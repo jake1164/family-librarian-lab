@@ -643,13 +643,19 @@ class CwaAdminSession:
         return _input_value(page, "mail_server")
 
     def configure_preserved_artifacts(self) -> None:
-        """Keep the approved source bytes through ingest and OPDS download."""
+        """Keep approved bytes unchanged and disable unrelated duplicate scans.
+
+        The lab asserts exact destination counts itself. CWA's automatic SQL
+        duplicate scan can deadlock its shared SQLite connection during import
+        (upstream #1355); it is outside the publishing boundary under test.
+        """
         if not self.sign_in():
             raise AssertionError("CWA admin sign-in failed while configuring artifact preservation.")
         settings = (
             ("/admin/config", "/admin/ajaxconfig", ("config_embed_metadata",)),
             ("/cwa-settings", "/cwa-settings", ("auto_convert", "auto_metadata_enforcement",
-                                                 "kindle_epub_fixer", "auto_metadata_fetch_enabled")),
+                                                 "kindle_epub_fixer", "auto_metadata_fetch_enabled",
+                                                 "duplicate_detection_enabled")),
         )
         for page_path, save_path, flags in settings:
             status, page = self._get(page_path)

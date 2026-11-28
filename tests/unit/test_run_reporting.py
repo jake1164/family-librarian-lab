@@ -74,7 +74,7 @@ def test_the_run_summary_names_both_commits_and_any_replaced_cwa(monkeypatch, tm
 
     for name, value in {
         "_describe_run_plan": lambda _: SimpleNamespace(confirm=lambda **_: True),
-        "discover_suites": lambda _: [Suite("selected")],
+        "discover_suites": lambda _: [Suite("base-security")],
         "select_suites": lambda suites, **_: suites,
         "_load_lab_env": lambda: {},
         "_check_no_conflicting_containers": lambda _: None,

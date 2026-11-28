@@ -37,7 +37,19 @@ the scenario requires Available, exactly one verified library import for the req
 exactly one matching CWA catalog entry. Duplicate imports must not be hidden by
 choosing an arbitrary OPDS match or disabling the automatic worker.
 
-Every scenario starts its own Compose project and uses a run-specific project name, network, named volumes, bootstrap credentials, and fixture title. The PostgreSQL database **and** the CWA/ABS library state are fresh. A test run must never point at a household library, an operator's CWA, or an operator's Audiobookshelf instance.
+Functional cases reuse a compatible running group by default. Candidate-triage and the three artifact suites
+share one compatible application/fixture project and database across suite boundaries; PostgreSQL, ClamAV and CWA are run-shared.
+Between cases the driver disables previous providers, cancels active requests, releases outstanding downloads,
+and empties the destination. Case-scoped provider identities keep semantic caches separate. Asset assertions
+exclude only IDs recorded before the case; newly appearing assets remain visible, including unexpected late
+work. Usage assertions compare durable ledger counters with the case-start baseline. No live database is
+truncated, no administrator discard feedback is fabricated, and exact acquisition/destination checks remain.
+
+A failed case or reset retires its group stack. Each case keeps separate logs/API traces and can be selected
+alone. Existing fresh-project suites have explicit audited exceptions while their fault/state reset contracts
+remain separate; adding a new case requires reviewing reuse. Clean-start, migration, backup and destructive
+fault assertions retain the lifecycle they test. A test run must never point at a household library, an
+operator's CWA, or an operator's Audiobookshelf instance.
 
 Automated runs explicitly enable local authentication and the sample metadata
 catalog, disable live metadata providers and unrelated chat/alert features, and
@@ -54,17 +66,16 @@ test driver
     |
     +-- Family Librarian HTTP API / browser checks
     |
-    +-- Compose project (unique per scenario)
-    |     |- postgres       (empty volume, migrations run normally)
+    +-- Compose project (reused group, or an audited isolated case)
+    |     |- postgres       (local server only for backup/restore)
     |     |- family-librarian (immutable image under test)
-    |     |- cwa            (local or SFTP profile; empty library/config/ingest)
-    |     |- sftp           (SFTP profile only; scoped to CWA's ingest volume)
+    |     |- sftp           (when testing the remote ingest transport)
     |     |- audiobookshelf (ABS profile; empty config/library)
     |     |- gutenberg-fixture (gutenberg profile; HTTPS archive/RDF server)
     |     `- optional controlled provider / fault proxy
     |
-    `-- clamav (one real scanner shared across a whole suite's cases, not
-          per-scenario -- see "ClamAV lifecycle" below)
+    `-- run-shared PostgreSQL (template-cloned group/case databases), CWA
+          (library reset between cases), and ClamAV (one real scanner)
 ```
 
 The test driver may call Family Librarian's public HTTP endpoints and the documented CWA/ABS HTTP surfaces using test-only accounts. It must not change `metadata.db`, write directly into CWA's managed library, or inspect a destination database to declare success. An observer may have read-only access to the test ingest volume for transport diagnostics, but the success assertion for CWA remains OPDS catalog visibility.
@@ -73,15 +84,20 @@ The CWA image/version, Audiobookshelf image/version, ClamAV image, and Family Li
 
 ### ClamAV lifecycle
 
-ClamAV is deliberately **not** part of any per-scenario Compose project. Its virus database never changes between cases — nothing writes to it, and the two scanner-outage fault cases (`SEC-03`, and the ABS equivalent) stop/start the *process* via a targeted Compose command against the scenario's own project, never a full container rebuild. Rebuilding and re-warming it for every single case measured at a consistent ~16–18s Compose down+up+readiness cost per case regardless of profile, and — found the hard way — the constant rebuild made its detection behavior depend on whatever `freshclam` happened to pull from the internet at that moment rather than being pinned and reproducible (see `SEC-02`'s fixture, below).
+ClamAV is deliberately **not** part of any case/group Compose project. One real scanner is owned by the
+whole run, including its prerequisite scenario. Scanner-outage cases stop/start that shared service and
+restore it before continuing. Cases execute serially; these faults must not overlap unrelated work.
+Rebuilding and warming a scanner for every case previously cost about 16–18 seconds each.
 
-Instead, one real ClamAV container is brought up once per **suite** (`ensure_shared_clamav()` in `family_librarian_lab/commands.py`, wired through `@SUITE.setup`/`@SUITE.teardown`) and reused by every case in that suite; each scenario's `family-librarian` container reaches it via a published host port and a stable non-`host.docker.internal` gateway hostname (Docker Desktop's own built-in DNS for that reserved name resolves IPv6-only here and isn't routable — confirmed for real, hence the non-reserved name). A suite that needs it stopped/restarted mid-case (a fault scenario) still only ever affects its own suite's shared instance, never another suite's.
+Suite setup calls `ensure_shared_clamav()` idempotently; suite teardown cannot remove the run-owned
+scanner. Each application reaches it through its published host port and the stable `lab-host-gateway`
+hostname. Final run cleanup removes it after all groups have closed (or preserves it with `--keep`).
 
 ### Profiles
 
 | Profile | Services | Scope |
 | --- | --- | --- |
-| `base` | Family Librarian, PostgreSQL | Deployment/migration/health and security-gate checks (ClamAV is suite-shared, not part of this profile — see "ClamAV lifecycle" above) |
+| `base` | Family Librarian, PostgreSQL | Deployment/migration/health and security-gate checks (ClamAV is run-shared, not part of this profile — see "ClamAV lifecycle" above) |
 | `cwa-local` | `base` + CWA with a shared ingest volume + a second, dedicated Mailpit relay (`cwa-mailpit`) | All ebook publishing scenarios on the local/shared-filesystem transport, plus CWA Kindle/e-reader delivery configuration (§8) — folded into this same profile, not a separate opt-in one, so a plain `cwa-local` deployment always has working Kindle delivery configured with no extra flags |
 | `cwa-sftp-key` | `base` + CWA + SFTP sidecar using CWA's ingest volume | Remote CWA transport with private-key authentication |
 | `cwa-sftp-password` | Same as key profile | Remote CWA transport with password authentication |

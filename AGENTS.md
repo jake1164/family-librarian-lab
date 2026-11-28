@@ -4,6 +4,28 @@ All agents working in this repository, including Claude Code and Codex, must rea
 changing, running, or reviewing anything here. It applies on every machine, including the shared lab host
 (`toontown-int-srv2`, `/opt/family-librarian-lab`).
 
+## Reuse running test environments by default
+
+- Before adding a scenario or a Compose lifecycle call, find an existing compatible test group and reuse its
+  running containers. Functional cases share group-scoped boot, authentication and fixture/destination setup;
+  a new case is not a reason for another `up`/`down`, container recreation or application restart.
+- Declare the group's isolation/reset contract. Retire prior background jobs before changing fixture behavior,
+  isolate case evidence, provider/cache identities and counters, and verify cleanup. Reusing a catalog work
+  requires retiring prior requests and clearing destination state first. Never truncate a live application's
+  database underneath its workers or weaken negative/exact-count assertions to accommodate shared state.
+- A dedicated fresh stack needs a documented reason tied to the assertion (for example clean installation,
+  migration, backup/restore or destructive fault recovery). Check existing fixtures first; put the reason next
+  to the lifecycle declaration and cover the exception in the harness setup audit. Restart tests perform only
+  the restart they actually test. Failed cleanup saves diagnostics and rebuilds the affected group explicitly.
+- Preserve independent case selection, per-case results/logs and failure recovery. Verify reused groups in
+  repeated and different orders so an earlier case cannot make a later case pass or fail.
+- Record stack starts/restarts/rebuilds and group timings in run results. Any change that increases lifecycle
+  counts must explain why reuse cannot preserve the test's meaning, and report its measured runtime cost.
+  Compare the unchanged full case inventory on the same host against the recorded baseline; do not claim a
+  speedup by skipping assertions, shortening required observation windows or omitting slow cases.
+- Generic lifecycle ownership stays in se-lab; product-specific readiness and reset logic stays in this lab.
+
+
 ## Temporary experiments are allowed; leave the shared lab restored
 
 The normal deployed state runs committed code. Within an authorized task, reversible experiments may use

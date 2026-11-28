@@ -12,6 +12,7 @@ from copy import deepcopy
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import re
 import threading
 import time
 from uuid import uuid4
@@ -42,6 +43,11 @@ RELEASE_SCENARIOS = {"author", "off", "role-off", "inconclusive", "title", "lang
 SCENARIOS |= {"release-" + name for name in RELEASE_SCENARIOS}
 EXCERPT_SCENARIOS = {"sample", "abridged", "german", "isbn", "injection", "off", "cloud", "invalid-json", "transport", "unknown", "echo"}
 SCENARIOS |= {"excerpt-" + name for name in EXCERPT_SCENARIOS}
+
+
+def is_source(value: str) -> bool:
+    """Case-scoped identities share this server, not semantic cache entries."""
+    return re.fullmatch(r"source-[ab](?:-[a-z0-9]+)*", value) is not None
 
 
 class Fixture:
@@ -316,7 +322,7 @@ def make_server(address: tuple[str, int]) -> ThreadingHTTPServer:
                 self.respond(200, fixture.state())
             elif self.path == "/health" or len(parts) == 2 and parts[1] == "health":
                 self.respond(200, {"status": "healthy", "operations": {"search": "available", "acquire": "available"}})
-            elif source in ("source-a", "source-b") and parts[1:] == ["manifest"]:
+            elif is_source(source) and parts[1:] == ["manifest"]:
                 self.respond(200, {"protocolVersions": ["2"], "protocolVersion": "2", "instanceId": fixture.instance_id + source,
                     "id": source, "name": source, "version": "1.0.0", "capabilities": {"mediaTypes": ["ebook", "audiobook"],
                     "operations": ["search", "acquire"], "features": []}})
@@ -348,7 +354,7 @@ def make_server(address: tuple[str, int]) -> ThreadingHTTPServer:
 
         def do_DELETE(self) -> None:
             parts = self.path.strip("/").split("/")
-            if len(parts) == 3 and parts[0] in ("source-a", "source-b") and parts[1] == "acquire":
+            if len(parts) == 3 and is_source(parts[0]) and parts[1] == "acquire":
                 with fixture.lock:
                     fixture.jobs.pop(parts[2], None)
                     fixture.outputs.pop(parts[2], None)
@@ -393,9 +399,9 @@ def make_server(address: tuple[str, int]) -> ThreadingHTTPServer:
                     if fixture.scenario == "triage-timeout":
                         time.sleep(25)  # exceeds FL's linked 20-second triage budget; lock is not held
                     self.respond(503 if fixture.scenario in ("triage-transport", "artifact-transport", "release-transport", "excerpt-transport") else 200, reply)
-                elif parts[0] in ("source-a", "source-b") and parts[1:] == ["search"]:
+                elif is_source(parts[0]) and parts[1:] == ["search"]:
                     self.respond(200, fixture.search(parts[0], body))
-                elif parts[0] in ("source-a", "source-b") and parts[1:] == ["acquire"]:
+                elif is_source(parts[0]) and parts[1:] == ["acquire"]:
                     with fixture.lock:
                         key = self.headers.get("Idempotency-Key", "").strip()
                         recorded = {"source": parts[0], "body": deepcopy(body), "idempotencyKey": key}

@@ -10,7 +10,7 @@ from family_librarian_lab.commands import FL_MODEL_ROLES, ensure_shared_clamav, 
 from family_librarian_lab.fixtures import artifact_release_epub
 
 SUITE = suite("artifact-release", group="artifact-release", order=40,
-              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE, clients.ABS_PROFILE))
+              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE))
 ROLE = "ArtifactValidationDecision"
 CASES = (
     ("AR-01", "author", 1, True, "Succeeded"),

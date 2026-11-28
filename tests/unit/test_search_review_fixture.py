@@ -60,6 +60,22 @@ def test_sources_are_distinct_and_only_offer_the_verified_copy_after_the_alias_s
         assert control.state() == {"scenario": "role-off", "searches": [], "modelCalls": [], "acquisitions": [], "acquireRequests": []}
 
 
+def test_case_scoped_sources_keep_manifest_and_acquisition_identity_separate():
+    with running_fixture() as base:
+        control = SearchReviewControl(base)
+        control.configure("triage-keep")
+        jobs = []
+        for source in ("source-a-ct-01-a123", "source-a-ct-02-b456"):
+            status, manifest = call(base, f"/{source}/manifest")
+            assert status == 200 and manifest["id"] == source
+            assert call(base, f"/{source}/search", {"mediaType": "ebook"})[0] == 200
+            status, job = call(base, f"/{source}/acquire", {"candidateReference": "copy-a"}, idempotency_key="same-key")
+            assert status == 202
+            jobs.append(job["jobId"])
+        assert len(set(jobs)) == 2
+        assert [a["source"] for a in control.state()["acquisitions"]] == ["source-a-ct-01-a123", "source-a-ct-02-b456"]
+
+
 @pytest.mark.parametrize("mode", ["keep", "author-delivery"])
 def test_acquire_replay_returns_the_same_job_without_another_logical_acquisition(mode):
     with running_fixture() as base:

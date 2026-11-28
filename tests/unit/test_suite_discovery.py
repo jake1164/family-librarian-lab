@@ -10,6 +10,7 @@ import unittest
 class SuiteDiscoveryTests(unittest.TestCase):
     def test_all_suites_discover_without_pytest(self):
         root = Path(__file__).resolve().parents[2]
+        framework_root = Path(sys.modules["agent"].__file__).resolve().parents[1] if "agent" in sys.modules else root / "se-lab"
         script = r'''
 import importlib.abc
 from pathlib import Path
@@ -49,7 +50,7 @@ print(f"Discovered {len(suites)} integration suites without pytest")
 '''
         result = subprocess.run(
             [sys.executable, "-c", script], cwd=root,
-            env={**os.environ, "PYTHONPATH": os.pathsep.join((str(root / "se-lab"), str(root)))},
+            env={**os.environ, "PYTHONPATH": os.pathsep.join((str(framework_root), str(root)))},
             capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

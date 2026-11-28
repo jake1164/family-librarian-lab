@@ -10,7 +10,7 @@ from family_librarian_lab.commands import FL_MODEL_ROLES, ensure_shared_clamav, 
 from family_librarian_lab.fixtures import EXCERPT_PRIVATE
 
 SUITE = suite("artifact-excerpt", group="artifact-excerpt", order=41,
-              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE, clients.ABS_PROFILE))
+              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE))
 ROLE = "ArtifactValidationDecision"
 CASES = (
     ("AX-01", "sample", True, "Succeeded"),

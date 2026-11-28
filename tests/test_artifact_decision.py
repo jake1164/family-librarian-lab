@@ -14,7 +14,7 @@ from family_librarian_lab import clients, question_cases as q
 from family_librarian_lab.commands import FL_MODEL_ROLES, ensure_shared_clamav, teardown_shared_clamav
 
 SUITE = suite("artifact-decision", group="artifact-decision", order=39,
-              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE, clients.ABS_PROFILE))
+              extra_profiles=(clients.SEARCH_REVIEW_PROFILE, clients.CWA_PROFILE))
 
 ROLE = "ArtifactValidationDecision"
 # id, fixture mode, model calls, ledger outcome, whether the file is held

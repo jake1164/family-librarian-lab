@@ -1,0 +1,102 @@
+"""Warm groups preserve exact counts and reject contaminated cleanup."""
+from types import SimpleNamespace
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "se-lab"))
+
+from family_librarian_lab.scenario_reuse import (
+    CaseApi, usage_delta, validate_group_policies, retire_previous_case, assert_settled_publishing)
+from family_librarian_lab.api import ApiResponse, FamilyLibrarianApi
+
+
+def row(calls, outcome="Succeeded", role="CandidateTriage"):
+    return {"role": role, "outcome": outcome, "calls": calls, "reportedTokens": calls * 10,
+            "callsWithoutUsage": 0}
+
+
+def test_usage_delta_retains_new_calls_and_unexpected_roles():
+    baseline = {"rows": [row(4)]}
+    current = {"rows": [row(5), row(1, role="ConversationResponse")]}
+    result = usage_delta(current, baseline)
+    assert [r["calls"] for r in result["rows"]] == [1, 1]
+    assert result["rows"][1]["role"] == "ConversationResponse"
+    assert current["rows"][0]["calls"] == 5
+
+
+def test_old_rows_do_not_turn_a_zero_call_case_into_a_false_positive():
+    assert usage_delta({"rows": [row(4)]}, {"rows": [row(4)]})["rows"] == []
+
+
+@pytest.mark.parametrize("current", [{"rows": [row(3)]}, {"rows": [row(4, "TransportFailure")]}])
+def test_changed_previous_usage_is_an_isolation_failure(current):
+    with pytest.raises(AssertionError):
+        usage_delta(current, {"rows": [row(4)]})
+
+
+def test_new_suites_cannot_silently_add_a_cold_stack():
+    with pytest.raises(AssertionError, match="reset contract"):
+        validate_group_policies([SimpleNamespace(name="new-feature")])
+
+
+def test_every_registered_suite_declares_lifecycle_policy():
+    from family_librarian_lab import commands
+    validate_group_policies(commands.discover_suites(commands.TESTS_ROOT))
+
+
+def test_new_case_in_legacy_suite_does_not_inherit_a_container_cycle():
+    target = SimpleNamespace(name="smtp", cases=[SimpleNamespace(test_id="SMTP-05")])
+    with pytest.raises(AssertionError, match="audited fresh-stack exception"):
+        validate_group_policies([target])
+
+
+def test_new_case_in_legacy_suite_does_not_inherit_a_container_cycle():
+    target = SimpleNamespace(name="smtp", cases=[SimpleNamespace(test_id="SMTP-05")])
+    with pytest.raises(AssertionError, match="audited fresh-stack exception"):
+        validate_group_policies([target])
+
+
+def test_failed_job_retirement_stops_before_fixture_or_asset_reset():
+    class Api:
+        def _request(self, method, path, **kwargs):
+            assert path == "/api/v1/admin/external-providers/"
+            return SimpleNamespace(status=200, body=[])
+        def list_requests(self):
+            return []
+        def release_provider_downloads(self):
+            return {"failed": 1}
+    with pytest.raises(AssertionError, match="did not retire"):
+        retire_previous_case(Api())
+
+
+@pytest.mark.parametrize("collection,status", [
+    ("libraryImports", "AwaitingVerification"), ("deliveries", "Uploading"), ("deliveryAttempts", "Submitting")])
+def test_destination_is_not_reset_while_previous_publication_is_running(collection, status):
+    with pytest.raises(AssertionError, match="has not settled"):
+        assert_settled_publishing({collection: [{"status": status}]})
+
+
+def test_repeated_case_gets_distinct_provider_and_reader_identities(monkeypatch):
+    base = FamilyLibrarianApi("http://fixture")
+    monkeypatch.setattr(FamilyLibrarianApi, "_request", lambda *a, **k: ApiResponse(200, {"rows": [], "assets": []}))
+    first, second = CaseApi(base, "AR-13"), CaseApi(base, "AR-13")
+    providers, readers = [], []
+    monkeypatch.setattr(FamilyLibrarianApi, "create_external_provider", lambda self, *args: providers.append(args))
+    monkeypatch.setattr(FamilyLibrarianApi, "create_reader", lambda self, *args: readers.append(args))
+    for api in (first, second):
+        api.create_external_provider("source-a", "source", "http://fixture/source-a")
+        api.create_reader("reader@example.test", "fixture-password")
+    assert providers[0][0] != providers[1][0] and providers[0][2] != providers[1][2]
+    assert readers[0][0] != readers[1][0] and all(row[0].endswith("@example.test") for row in readers)
+
+
+def test_case_view_excludes_only_known_asset_ids_and_keeps_unexpected_new_assets(monkeypatch):
+    base = FamilyLibrarianApi("http://fixture")
+    monkeypatch.setattr(FamilyLibrarianApi, "_request", lambda *a, **k: ApiResponse(200, {"rows": [], "assets": [{"assetId": "old"}]}))
+    api = CaseApi(base, "AR-01")
+    monkeypatch.setattr(FamilyLibrarianApi, "_request", lambda *a, **k: ApiResponse(200, {
+        "assets": [{"assetId": "old"}, {"assetId": "new"}, {"assetId": "late-previous-job"}]}))
+    result = api._request("GET", "/api/v1/admin/media-assets/recent?limit=100")
+    assert [row["assetId"] for row in result.body["assets"]] == ["new", "late-previous-job"]

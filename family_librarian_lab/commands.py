@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
@@ -29,8 +29,11 @@ from agent.planning import RunPlan, RunReport
 from agent.simulators import matrix as matrix_fixture
 from agent.suites import CaseFunc, Suite, SuiteRunResult, SuitesRunSummary, discover_suites, run_suites, select_suites
 
-from family_librarian_lab import clients, gutenberg_fixtures, question_cases, request_snapshot
+from family_librarian_lab import clients, gutenberg_fixtures, question_cases, request_snapshot, scenario_reuse
 from family_librarian_lab.api import FamilyLibrarianApi
+
+if TYPE_CHECKING:
+    from agent.scenario_groups import ScenarioGroup
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1410,8 +1413,10 @@ def _redact_configured_secrets(text: str, values: dict[str, str]) -> str:
     return _redact(text, values)
 
 
-def _capture_result(values: dict[str, str], project_name: str, checks: dict[str, object], outcome: str) -> Path:
-    run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{project_name}"
+def _capture_result(values: dict[str, str], project_name: str, checks: dict[str, object], outcome: str,
+                    *, case_id: str | None = None) -> Path:
+    artifact_name = project_name if case_id is None else f"{LAB_PROJECT_PREFIX}-{case_id.lower()}-{project_name.rsplit('-', 1)[-1]}"
+    run_id = f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{artifact_name}"
     run_directory = RESULTS_ROOT / run_id
     run_directory.mkdir(parents=True, exist_ok=False)
 
@@ -2490,6 +2495,7 @@ class _BaseScenario:
             # Readiness logs predate the scenario's actual actions. Refresh
             # them before teardown so failures retain acquisition/scan evidence.
             logs = _compose(self._values, self.project_name, "logs", "--no-color",
+                            "--since", self._started_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
                             profiles=ALL_PROFILES, capture=True)
             text = logs.stdout + logs.stderr
             if self._shared_cwa:
@@ -2508,7 +2514,7 @@ class _BaseScenario:
                 profiles=ALL_PROFILES, capture=True,
             )
             if result.returncode:
-                print(_redact(result.stderr, self._values), file=sys.stderr, end="")
+                raise RuntimeError(f"Could not retire scenario {self.project_name}: " + _redact(result.stderr, self._values))
             self._drop_database()
         return False
 
@@ -2799,20 +2805,59 @@ class _BaseScenarioFactory:
         # Run-owned, independent of a suite replacing extra_env with TLS or
         # question fixtures. Every scenario needs the scanner for readiness.
         self.shared_scanner_env: dict[str, str] = {}
+        self.active_group: str | None = None
+        self.scenario_groups: dict[str, ScenarioGroup] = {}
+        self.group_profiles: tuple[str, ...] | None = None
+        self._warm_signature: tuple | None = None
+        self.cold_cases = 0
 
     def __call__(self, test_id: str, *, catcher_relay: bool = False) -> _BaseScenario:
+        if self.active_group in scenario_reuse.WARM_GROUPS:
+            from agent.scenario_groups import ScenarioGroup
+            name = "scripted-policy"
+            signature = (self.extra_env, self.seed_readers, self.local_database, catcher_relay)
+            if name in self.scenario_groups and self.scenario_groups[name].environment is not None:
+                if signature != self._warm_signature:
+                    raise AssertionError("Incompatible startup settings need a separate verified reuse contract.")
+            else:
+                self._warm_signature = (self.extra_env.copy(), self.seed_readers, self.local_database, catcher_relay)
+            if name not in self.scenario_groups:
+                self.scenario_groups[name] = ScenarioGroup(
+                    lambda case: self._new_scenario(case, catcher_relay=catcher_relay, profiles=self.group_profiles),
+                    scenario_reuse.begin_case, scenario_reuse.finish_case,
+                )
+            return self.scenario_groups[name].case(test_id)
+        self.cold_cases += 1
+        return self._new_scenario(test_id, catcher_relay=catcher_relay)
+
+    def _new_scenario(self, test_id: str, *, catcher_relay: bool = False,
+                      profiles: tuple[str, ...] | None = None) -> _BaseScenario:
         """`catcher_relay` wires CWA to the lab catcher from the start, ignoring any real relay in lab.env, so the
         real relay's settings are never applied to this scenario."""
         return _BaseScenario(
             _without_real_cwa_relay(self._values) if catcher_relay else self._values,
             test_id,
             keep=self._keep,
-            profiles=self.active_profiles,
+            profiles=self.active_profiles if profiles is None else profiles,
             extra_env={**self.shared_scanner_env, **self.extra_env},
             seed_readers=self.seed_readers,
             shared_database_env=None if self.local_database else self.shared_database_env,
             shared_cwa_env=self.shared_cwa_env,
         )
+
+    def close_group(self, name: str) -> None:
+        if name in self.scenario_groups:
+            self.scenario_groups[name].close()
+
+    def close_groups(self) -> None:
+        for group in self.scenario_groups.values():
+            group.close()
+
+    def lifecycle_report(self) -> dict:
+        groups = {name: group.report() for name, group in self.scenario_groups.items()}
+        return {"fresh_cases": self.cold_cases, "groups": groups,
+                "scenario_starts": self.cold_cases + sum(group.starts for group in self.scenario_groups.values()),
+                "reused_cases": sum(group.reuses for group in self.scenario_groups.values())}
 
 
 def _without_real_cwa_relay(values: dict[str, str]) -> dict[str, str]:
@@ -2853,34 +2898,49 @@ def _scoped_for_run(suites: Sequence[Suite], factory: _BaseScenarioFactory) -> l
     plain for-loop, no concurrency), so a single shared mutable attribute on
     the factory is safe."""
 
+    factory.group_profiles = tuple(sorted({profile for target in suites if target.name in scenario_reuse.WARM_GROUPS
+                                          for profile in _profiles_for(target)}))
+
     def _empty_setup() -> None:
         pass
 
-    def _bind(func: CaseFunc, profiles: tuple[str, ...], *, reset: bool = False) -> CaseFunc:
+    def _bind(func: CaseFunc, profiles: tuple[str, ...], name: str, *, reset: bool = False,
+              teardown: bool = False, close_after: bool = False) -> CaseFunc:
         @functools.wraps(func)
         def wrapped(*args: object, **kwargs: object) -> object:
             previous = factory.active_profiles
+            previous_group = factory.active_group
             factory.active_profiles = profiles
+            factory.active_group = name
             try:
                 if reset:
+                    if name not in scenario_reuse.WARM_GROUPS:
+                        factory.close_groups()
                     factory.extra_env = {}
                     factory.seed_readers = False
                     factory.local_database = False
                 return func(*args, **kwargs)
             finally:
-                factory.active_profiles = previous
+                try:
+                    if teardown and close_after:
+                        factory.close_groups()
+                finally:
+                    factory.active_profiles = previous
+                    factory.active_group = previous_group
 
         return wrapped
 
     scoped: list[Suite] = []
-    for target in suites:
+    for index, target in enumerate(suites):
         profiles = _profiles_for(target)
+        close_after = index + 1 == len(suites) or suites[index + 1].name not in scenario_reuse.WARM_GROUPS
         scoped.append(
             replace(
                 target,
-                cases=[replace(case, func=_bind(case.func, profiles)) for case in target.cases],
-                setup_fn=_bind(target.setup_fn or _empty_setup, profiles, reset=True),
-                teardown_fn=_bind(target.teardown_fn, profiles) if target.teardown_fn is not None else None,
+                cases=[replace(case, func=_bind(case.func, profiles, target.name)) for case in target.cases],
+                setup_fn=_bind(target.setup_fn or _empty_setup, profiles, target.name, reset=True),
+                teardown_fn=_bind(target.teardown_fn or _empty_setup, profiles, target.name,
+                                 teardown=True, close_after=close_after),
             )
         )
     return scoped
@@ -4328,6 +4388,7 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
     if not suites:
         selector = f" and case {args.case!r}" if args.case else ""
         raise SystemExit(f"No suites found for group {args.test_group!r}{selector}.")
+    scenario_reuse.validate_group_policies(suites)
 
     # Every scenario reuses the same fixed DEFAULT_HOST_PORT regardless of
     # its own unique, timestamped Compose project name -- a second `run`
@@ -4379,6 +4440,7 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
                 )], failed=True)
         finally:
             _RUN_OWNS_SHARED_SERVICES = False
+            factory.close_groups()
             # --keep leaves kept scenarios pointing at these, so keep them too.
             if not args.keep:
                 _stop_shared_cwa(values)
@@ -4396,6 +4458,7 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
             "prerequisites": "results-run-prerequisites.json",
             "completed_at_utc": datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ"),
             "shared_cwa_replacements": [path.name for path in _SHARED_CWA_REPLACEMENTS],
+            "scenario_lifecycle": factory.lifecycle_report(),
             "suites": [
                 {
                     "suite": result.suite_name,
@@ -4403,6 +4466,7 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
                     "actual": result.actual,
                     "setup_ok": result.setup_ok,
                     "setup_error": result.setup_error,
+                    "duration_seconds": result.duration_seconds,
                     "drifted": result.drifted,
                     "result": f"results-{result.suite_name}.json",
                 }
@@ -4435,6 +4499,8 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
         run_report.add("Completed at UTC", completed_at.strftime("%Y-%m-%dT%H:%M:%SZ"))
         run_report.add("Duration", lab_common.format_duration(int((completed_at - started_at).total_seconds())))
         run_report.add("Result", "FAIL" if failed else "PASS")
+        lifecycle = factory.lifecycle_report()
+        run_report.add("Scenario stacks", f"{lifecycle['scenario_starts']} starts, {lifecycle['reused_cases']} reused cases")
         run_report.print()
 
         return 1 if failed else 0

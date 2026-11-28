@@ -62,10 +62,10 @@ def _teardown():
     teardown_shared_clamav()
 
 
-def _wait_for_cycle(api, request_id, *, beyond=0, timeout=180):
+def _wait_for_cycle(api, request_id, *, beyond=0, timeout=180, provider_id="source-a"):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        attempts = [row for row in api.provider_attempts(request_id) if row.get("providerId") == "source-a"]
+        attempts = [row for row in api.provider_attempts(request_id) if row.get("providerId") == provider_id]
         if len(attempts) > beyond:
             return attempts
         time.sleep(1)
@@ -86,7 +86,7 @@ def _exercise(scenario, mode, level, targets, calls, outcome):
          "localModel": "lab/triage", "cloudModel": None, "reasoning": "Disabled"} for role in FL_MODEL_ROLES
     ])
     request_id, _ = api.create_demo_request("Audiobook" if mode in ("parts", "parts-veto") else "Ebook", slug="cinder-gate")
-    attempts = _wait_for_cycle(api, request_id)
+    attempts = _wait_for_cycle(api, request_id, provider_id=row["providerId"])
     if mode == "veto-only":
         assert any("Automated candidate review" in row["summary"] for row in attempts), attempts
         # The provider's daily interval is intentionally honored even by bulk
@@ -98,7 +98,7 @@ def _exercise(scenario, mode, level, targets, calls, outcome):
         prior_request = request_id
         request_id, _ = api.create_demo_request("Ebook", slug="cinder-gate")
         assert request_id != prior_request
-        attempts = _wait_for_cycle(api, request_id)
+        attempts = _wait_for_cycle(api, request_id, provider_id=row["providerId"])
     if mode == "author-fresh-strong":
         # The changed pool refuses the first proposal, then the normal retry
         # worker immediately selects the new strong copy in a second pass.

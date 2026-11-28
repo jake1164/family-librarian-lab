@@ -16,7 +16,8 @@ from family_librarian_lab.clients import CwaAdminSession, CwaClient
 from family_librarian_lab import clients, commands
 
 BASIC = ("config_embed_metadata",)
-INGEST = ("auto_convert", "auto_metadata_enforcement", "kindle_epub_fixer", "auto_metadata_fetch_enabled")
+INGEST = ("auto_convert", "auto_metadata_enforcement", "kindle_epub_fixer", "auto_metadata_fetch_enabled",
+          "duplicate_detection_enabled")
 
 
 @contextmanager
@@ -116,6 +117,14 @@ def test_configuration_disables_both_rewriters_and_preserves_other_form_values()
         assert [path for path, _ in state["posts"]] == ["/admin/ajaxconfig", "/cwa-settings"]
         client.configure_preserved_artifacts()
         assert len(state["posts"]) == 2, "Already-preserving settings need no second POST."
+
+
+def test_duplicate_scan_is_disabled_even_when_all_artifact_rewriters_are_already_off():
+    with cwa_forms() as (url, state):
+        state["enabled"] = {"duplicate_detection_enabled"}
+        CwaAdminSession(url).configure_preserved_artifacts()
+        assert state["enabled"] == set()
+        assert [path for path, _ in state["posts"]] == ["/cwa-settings"]
 
 
 def test_http_200_validation_error_does_not_count_as_a_saved_configuration():

@@ -105,11 +105,15 @@ everything, use `./lab down --clean-volumes`.
 `./lab run` discovers suites through se-lab and defaults to `--test-group all` — every
 suite, matching se-lab's own `select_suites()` default and the legacy m3undle-lab
 convention (`./lab run <branch>` runs everything; narrow down explicitly, not the other
-way around). Each case receives a new Compose project, PostgreSQL volume, and Family
-Librarian storage volume; its results include the deployment artifacts plus a redacted
-API trace. ClamAV is the one exception: it's shared across a whole suite's cases, not
-per-case (see [the design doc's "ClamAV lifecycle"](docs/01-family-librarian-integration-test-design.md#clamav-lifecycle)
-for why). `--keep` preserves case projects for investigation, and `--skip-build` uses an
+way around). Candidate-triage, artifact-decision, artifact-release and artifact-excerpt
+reuse one compatible application/fixture stack across their cases and suite boundaries. They retire previous
+requests/downloads through the admin API, use case-scoped provider identities to isolate
+semantic caches, empty the destination, and assert case-local asset and usage evidence.
+A failed case/reset retires that stack before the next case. Other suites currently use
+fresh projects under an explicit lifecycle audit; new cases cannot silently inherit that
+exception. PostgreSQL, ClamAV and CWA are shared across the run. Every case retains its
+own deployment evidence and redacted API trace; the final manifest records group starts,
+reuse counts and case/suite durations. `--keep` preserves projects for investigation, and `--skip-build` uses an
 image built by an earlier `./lab build`/`./lab up`. Use `--test-group base` to narrow to
 one group, or `--case SEC-02` to run one registered scenario while investigating a
 failure.
@@ -145,6 +149,11 @@ replaces it once so that one hang does not fail every later case. The case durin
 result. Its logs and Docker state, including recent health checks, are saved first in
 `results/<time>-shared-cwa-diagnostics/`, and the run summary says how often CWA was replaced. A replacement is a
 reason to look at those files, even when every later case passes.
+
+The disposable CWA has artifact rewriting and automatic duplicate detection disabled through
+its settings forms, with readback verification. Automatic duplicate scanning has an upstream
+SQLite deadlock that can stop OPDS/HTTP responses after import; the lab independently asserts
+exact destination counts and retains duplicate-import detection in its tests.
 
 `./lab report failed` links a case's log folder only if the reported run created it. A case that failed before its
 containers started has none. The run summary lists the product commit and the lab commit separately.

@@ -168,7 +168,7 @@ def test_run_preflight_failure_is_saved_and_disposable_even_with_keep(monkeypatc
 def test_run_stops_before_main_suites_and_cleans_shared_services_when_preflight_fails(monkeypatch, tmp_path):
     stopped = []
     monkeypatch.setattr(commands, "_describe_run_plan", lambda _: SimpleNamespace(confirm=lambda **_: True))
-    monkeypatch.setattr(commands, "discover_suites", lambda _: [Suite("selected")])
+    monkeypatch.setattr(commands, "discover_suites", lambda _: [Suite("base-security")])
     monkeypatch.setattr(commands, "select_suites", lambda suites, **_: suites)
     monkeypatch.setattr(commands.lab_common, "run_lock", lambda **_: nullcontext())
     monkeypatch.setattr(commands, "_load_lab_env", lambda: {})
@@ -221,9 +221,9 @@ def test_all_registered_suites_have_audited_profiles_and_fixture_setup(monkeypat
         "acquisition-questions-matrix": {"matrix", "cwa-local", "external-provider"},
         "search-review": {"search-review", "cwa-local"},
         "candidate-triage": {"search-review", "cwa-local", "abs"},
-        "artifact-decision": {"search-review", "cwa-local", "abs"},
-        "artifact-release": {"search-review", "cwa-local", "abs"},
-        "artifact-excerpt": {"search-review", "cwa-local", "abs"},
+        "artifact-decision": {"search-review", "cwa-local"},
+        "artifact-release": {"search-review", "cwa-local"},
+        "artifact-excerpt": {"search-review", "cwa-local"},
     }
     suites = commands.discover_suites(commands.TESTS_ROOT)
     assert {s.name for s in suites} == expected_profiles.keys(), "Audit prerequisites when registering a new suite"
@@ -233,7 +233,7 @@ def test_all_registered_suites_have_audited_profiles_and_fixture_setup(monkeypat
 
     def make_probe(target):
         def probe(ctx, scenario_factory):
-            scenario = scenario_factory("SETUP-AUDIT")
+            scenario = scenario_factory._new_scenario("SETUP-AUDIT")
             assert set(scenario._profiles) == {commands.PROFILE, *expected_profiles[target.name]}
             assert scenario._values["FAMILY_LIBRARIAN_DEMO_PROVIDER_ENABLED"] == "true"
             assert scenario._values["FAMILY_LIBRARIAN_CLAMAV_HOST"] == "shared-scanner"
