@@ -395,8 +395,10 @@ no Matrix interaction alerts.
 
 `./lab up` also presets the **setup guidance** family members are shown: with `cwa-local`, the Kindle sender is
 the address CWA's relay really sends from (set `FAMILY_LIBRARIAN_AMAZON_STORE` in `lab.env` to try another Amazon
-store); with `matrix`, sign-in instructions and the Element Web address, with Element X phone help off because
-that app cannot use this plain-http homeserver. It also creates one member with nothing set up
+store); with `matrix`, sign-in instructions and the Element Web address. The product's phone and computer app help
+stays on, as on a real installation, so the QR code and download links can be looked over. They name this lab's
+messaging server, which only the Element Web address can reach: no phone or desktop app can sign in to it. It also
+creates one member with nothing set up
 (`newmember@sydneyelvis.net`, plus a `newmember` Matrix account), printed as **First-time setup test member**.
 Signing in as them opens the setup wizard, once; `./lab base down` and `up` again resets it. A product build
 without the wizard still comes up: the presets are skipped with a message.

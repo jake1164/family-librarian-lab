@@ -251,8 +251,8 @@ MATRIX_HOUSEHOLD_PASSWORD = "Admin123!"
 MATRIX_NEWCOMER_USERNAME = "newmember"
 MATRIX_NEWCOMER_PASSWORD = "Admin123!"
 MATRIX_SIGN_IN_INSTRUCTIONS = (
-    "Lab: open the web app below and sign in with the lab messaging username and password that "
-    "'./lab up' printed. Chat in an unencrypted conversation."
+    "Lab only: the phone and computer apps cannot reach this test server. Sign in with the web app linked on this "
+    "page, using the lab messaging username and password that './lab up' printed, in an unencrypted conversation."
 )
 
 # Element Web: a browser Matrix client so a person can sign in as the household
