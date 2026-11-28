@@ -1,6 +1,7 @@
 """Run setup must be deterministic and reject broken prerequisites before cases run."""
 
 from contextlib import nullcontext
+import builtins
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -9,6 +10,34 @@ import pytest
 
 from agent.suites import Suite, run_suites
 from family_librarian_lab import clients, commands
+
+
+@pytest.mark.parametrize("group", ["all", "candidate-triage"])
+def test_missing_group_framework_stops_before_checkout_configuration_or_containers(monkeypatch, group):
+    original_import = builtins.__import__
+
+    def missing_framework(name, *args, **kwargs):
+        if name == "agent.scenario_groups":
+            raise ModuleNotFoundError("No module named 'agent.scenario_groups'", name=name)
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", missing_framework)
+    monkeypatch.setattr(commands, "_describe_run_plan", lambda _: SimpleNamespace(confirm=lambda **_: True))
+    suites = [Suite("base-security"), Suite("candidate-triage")]
+    monkeypatch.setattr(commands, "discover_suites", lambda _: suites)
+    monkeypatch.setattr(commands, "select_suites", lambda suites, **_: suites if group == "all" else suites[1:])
+    for name in ("_checkout_source", "_load_lab_env", "ensure_shared_postgres", "ensure_shared_cwa",
+                 "ensure_shared_clamav"):
+        monkeypatch.setattr(commands, name, lambda *_, **__: pytest.fail("dependency failure must precede setup"))
+    monkeypatch.setattr(commands.lab_common, "run_lock",
+                        lambda **_: pytest.fail("dependency failure must precede the run lock"))
+    args = SimpleNamespace(target=None, skip_build=False, yes=True, test_group=group, case=None, keep=False)
+
+    with pytest.raises(SystemExit, match="git submodule update --init --recursive") as error:
+        commands.handle_run(args, None)
+
+    assert "agent.scenario_groups" in str(error.value)
+    assert "pin" in str(error.value)
 
 
 def test_run_ignores_manual_live_services_and_preserves_suite_fixtures():

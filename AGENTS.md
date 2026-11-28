@@ -99,6 +99,11 @@ Make durable changes in its own repository, obtain commit/push approval there, t
 here in a separate approved commit. Temporary submodule experiments follow the same baseline and restoration
 rules above, including restoring the host's submodule checkout and gitlink; do not leave a host-only fix behind.
 
+When lab code starts using a new framework API, include the matching submodule pointer update in that lab
+change. Verify imports and focused consumer tests using this checkout's pinned submodule, not a standalone
+framework clone or a temporary host overlay. Check required framework APIs before building or starting services
+so an incomplete dependency update fails immediately rather than after earlier suites have finished.
+
 ## Before reporting work complete
 
 - Run the lab's unit tests (`tests/unit`) after any change to `family_librarian_lab/`. State plainly if a check

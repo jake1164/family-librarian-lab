@@ -46,6 +46,36 @@ def test_every_registered_suite_declares_lifecycle_policy():
     validate_group_policies(commands.discover_suites(commands.TESTS_ROOT))
 
 
+def test_pinned_framework_reuses_the_actual_factory_environment(monkeypatch):
+    from contextlib import contextmanager
+    from family_librarian_lab import commands, scenario_reuse
+    events = []
+
+    @contextmanager
+    def environment(*args, **kwargs):
+        events.append("start")
+        try:
+            yield object()
+        finally:
+            events.append("stop")
+
+    monkeypatch.setattr(commands._BaseScenarioFactory, "_new_scenario", environment)
+    monkeypatch.setattr(scenario_reuse, "begin_case", lambda *args: None)
+    monkeypatch.setattr(scenario_reuse, "finish_case", lambda *args: None)
+    factory = commands._BaseScenarioFactory({}, keep=False)
+    factory.active_group = "candidate-triage"
+    with factory("CT-01") as first:
+        pass
+    factory.active_group = "artifact-release"
+    with factory("AR-01") as second:
+        assert second is first
+    factory.close_groups()
+
+    assert events == ["start", "stop"]
+    report = factory.lifecycle_report()
+    assert report["scenario_starts"] == 1 and report["reused_cases"] == 1
+
+
 def test_new_case_in_legacy_suite_does_not_inherit_a_container_cycle():
     target = SimpleNamespace(name="smtp", cases=[SimpleNamespace(test_id="SMTP-05")])
     with pytest.raises(AssertionError, match="audited fresh-stack exception"):

@@ -2754,6 +2754,18 @@ done
         _wait_for_service(self._values, SHARED_CLAMAV_PROJECT, "clamav")
 
 
+def _scenario_group_type() -> type[ScenarioGroup]:
+    try:
+        from agent.scenario_groups import ScenarioGroup
+    except ImportError as error:
+        raise SystemExit(
+            "The selected suites require se-lab's agent.scenario_groups.ScenarioGroup. "
+            "Run git submodule update --init --recursive. If this persists, update the lab's se-lab pin "
+            f"to a revision containing ScenarioGroup. Import error: {error}"
+        ) from error
+    return ScenarioGroup
+
+
 class _BaseScenarioFactory:
     """Builds each case's isolated scenario using whichever compose
     profile(s) are currently active -- see `_scoped_for_run()`, which sets
@@ -2813,7 +2825,7 @@ class _BaseScenarioFactory:
 
     def __call__(self, test_id: str, *, catcher_relay: bool = False) -> _BaseScenario:
         if self.active_group in scenario_reuse.WARM_GROUPS:
-            from agent.scenario_groups import ScenarioGroup
+            group_type = _scenario_group_type()
             name = "scripted-policy"
             signature = (self.extra_env, self.seed_readers, self.local_database, catcher_relay)
             if name in self.scenario_groups and self.scenario_groups[name].environment is not None:
@@ -2822,7 +2834,7 @@ class _BaseScenarioFactory:
             else:
                 self._warm_signature = (self.extra_env.copy(), self.seed_readers, self.local_database, catcher_relay)
             if name not in self.scenario_groups:
-                self.scenario_groups[name] = ScenarioGroup(
+                self.scenario_groups[name] = group_type(
                     lambda case: self._new_scenario(case, catcher_relay=catcher_relay, profiles=self.group_profiles),
                     scenario_reuse.begin_case, scenario_reuse.finish_case,
                 )
@@ -4389,6 +4401,8 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
         selector = f" and case {args.case!r}" if args.case else ""
         raise SystemExit(f"No suites found for group {args.test_group!r}{selector}.")
     scenario_reuse.validate_group_policies(suites)
+    if any(suite.name in scenario_reuse.WARM_GROUPS for suite in suites):
+        _scenario_group_type()
 
     # Every scenario reuses the same fixed DEFAULT_HOST_PORT regardless of
     # its own unique, timestamped Compose project name -- a second `run`
