@@ -479,6 +479,9 @@ class FamilyLibrarianApi:
             },
         )
 
+    def set_show_element_help(self, enabled: bool) -> bool:
+        return self._put_setup_guidance("messaging/element-help", {"enabled": enabled})
+
     def _put_setup_guidance(self, section: str, body: dict[str, object]) -> bool:
         response = self._request("PUT", f"/api/v1/admin/setup-guidance/{section}", json_body=body)
         # An older product has no such route: an unmatched write answers 404 or 405.

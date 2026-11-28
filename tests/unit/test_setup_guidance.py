@@ -31,13 +31,16 @@ def test_kindle_and_messaging_guidance_use_the_admin_routes():
 
     assert api.set_kindle_guidance(sender_address="cwa@example.test", amazon_store=None)
     assert api.set_messaging_guidance(sign_in_instructions="Sign in.", web_app_url="http://lab:18009")
+    assert api.set_show_element_help(True)
 
     assert [(method, path) for method, path, _ in api.calls] == [
         ("PUT", "/api/v1/admin/setup-guidance/kindle"),
         ("PUT", "/api/v1/admin/setup-guidance/messaging"),
+        ("PUT", "/api/v1/admin/setup-guidance/messaging/element-help"),
     ]
     assert api.calls[0][2] == {"kindleSenderAddress": "cwa@example.test", "amazonStore": None}
     assert api.calls[1][2]["serverName"] is None
+    assert api.calls[2][2] == {"enabled": True}
 
 
 @pytest.mark.parametrize("status", [404, 405])

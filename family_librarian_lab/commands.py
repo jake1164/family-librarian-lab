@@ -1174,17 +1174,16 @@ def _wire_destinations(
         wiring.matrix_bot_user_id = bot_user_id
 
         # The server name stays blank so the product derives it from the bot ID. The product's phone and computer
-        # app help stays on, as on a real installation, so it can be looked over here. Only Element Web can sign in
-        # to this lab homeserver, and the sign-in text says so.
-        _preset_setup_guidance(
-            api.set_messaging_guidance(
-                sign_in_instructions=clients.MATRIX_SIGN_IN_INSTRUCTIONS,
-                web_app_url=_public_url(
-                    values, clients.ELEMENT_DEFAULT_HOST_PORT, "FAMILY_LIBRARIAN_ELEMENT_HOST_PORT"
-                ),
-            ),
-            "messaging",
-        )
+        # app help is turned on, as on a new installation, so it can be looked over here. It is set rather than left
+        # alone because a reused database keeps what was saved before. Only Element Web can sign in to this lab
+        # homeserver, and the sign-in text says so.
+        if api.set_messaging_guidance(
+            sign_in_instructions=clients.MATRIX_SIGN_IN_INSTRUCTIONS,
+            web_app_url=_public_url(values, clients.ELEMENT_DEFAULT_HOST_PORT, "FAMILY_LIBRARIAN_ELEMENT_HOST_PORT"),
+        ):
+            api.set_show_element_help(True)
+        else:
+            _preset_setup_guidance(False, "messaging")
 
         if seed_newcomer:
             newcomer = clients.MatrixTestClient(matrix_base_url, clients.MATRIX_SERVER_NAME)
