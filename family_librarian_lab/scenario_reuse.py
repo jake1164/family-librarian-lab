@@ -3,6 +3,8 @@
 Keep the application and its database alive. Requests/jobs and assets are retired
 before fixture reconfiguration; the destination is emptied using the existing
 lab reset. The usage ledger remains durable and cases assert its measured delta.
+Daily request quotas also accumulate across cases and retiring a request does not
+return them; the shared destination wiring turns them off for every lab stack.
 """
 from __future__ import annotations
 

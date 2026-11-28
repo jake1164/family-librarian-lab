@@ -979,6 +979,7 @@ def _wire_destinations(
     `seed_newcomer` is for manual `up` only: one more member with nothing set
     up, for trying the first-time setup by hand. Suites that need a new member
     create their own."""
+    _turn_off_daily_request_quotas(api)
     wiring = DestinationWiring()
 
     if any(profile in profiles for profile in _CWA_SCENARIO_PROFILES):
@@ -1207,6 +1208,12 @@ def _preset_setup_guidance(applied: bool, section: str) -> None:
     """`up` also deploys older product branches, which have nowhere to save guidance. Say so and carry on."""
     if not applied:
         print(f"This product build has no {section} setup guidance settings; skipped presetting them.", flush=True)
+
+
+def _turn_off_daily_request_quotas(api: FamilyLibrarianApi) -> None:
+    """Testing files many requests as the same accounts on one day, and cancelling them does not return daily quota."""
+    if api.turn_off_default_request_quotas():
+        print("Turned off the daily request quotas for testing (Settings > Acquisition limits).", flush=True)
 
 
 def _print_connection_info(

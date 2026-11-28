@@ -130,3 +130,65 @@ def test_case_view_excludes_only_known_asset_ids_and_keeps_unexpected_new_assets
         "assets": [{"assetId": "old"}, {"assetId": "new"}, {"assetId": "late-previous-job"}]}))
     result = api._request("GET", "/api/v1/admin/media-assets/recent?limit=100")
     assert [row["assetId"] for row in result.body["assets"]] == ["new", "late-previous-job"]
+
+
+def _limits_api(monkeypatch, get_response):
+    calls = []
+
+    def request(self, method, path, **kwargs):
+        calls.append((method, path, kwargs.get("json_body")))
+        return get_response if method == "GET" else ApiResponse(200, {})
+
+    monkeypatch.setattr(FamilyLibrarianApi, "_request", request)
+    return FamilyLibrarianApi("http://example.test"), calls
+
+
+def _limits(customized):
+    values = {"globalQuota": {"unlimited": False, "limit": 200, "period": "Daily"},
+              "globalOutstanding": {"unlimited": False, "limit": 100}, "maxConcurrentWorkflows": 5,
+              "userQuota": {"unlimited": False, "limit": 50, "period": "Daily"},
+              "userOutstanding": {"unlimited": False, "limit": 50}}
+    return values, ApiResponse(200, {"values": values, "timeZoneId": "UTC", "isCustomized": customized})
+
+
+def test_testing_turns_off_only_the_daily_request_quotas(monkeypatch):
+    values, response = _limits(customized=False)
+    api, calls = _limits_api(monkeypatch, response)
+
+    assert api.turn_off_default_request_quotas() is True
+
+    method, path, body = calls[-1]
+    assert (method, path) == ("PUT", "/api/v1/admin/acquisition/limits")
+    unlimited = {"unlimited": True, "limit": 0, "period": "Daily"}
+    assert body == {"values": {**values, "globalQuota": unlimited, "userQuota": unlimited}, "timeZoneId": "UTC"}
+
+
+@pytest.mark.parametrize("response", [
+    _limits(customized=True)[1], ApiResponse(404, None), ApiResponse(200, {"non_json_bytes": 900})],
+    ids=["saved-by-someone", "older-product-404", "older-product-web-page"])
+def test_saved_limits_and_older_products_are_left_alone(monkeypatch, response):
+    api, calls = _limits_api(monkeypatch, response)
+
+    assert api.turn_off_default_request_quotas() is False
+    assert [method for method, _, _ in calls] == ["GET"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_a_failing_limits_read_is_not_mistaken_for_an_older_product(monkeypatch, status):
+    api, calls = _limits_api(monkeypatch, ApiResponse(status, None))
+
+    with pytest.raises(AssertionError, match="acquisition limits"):
+        api.turn_off_default_request_quotas()
+    assert [method for method, _, _ in calls] == ["GET"]
+
+
+def test_every_lab_setup_turns_the_quotas_off_even_with_no_destinations(capsys):
+    from family_librarian_lab import commands
+
+    events = []
+    api = SimpleNamespace(turn_off_default_request_quotas=lambda: events.append("off") or True)
+
+    commands._wire_destinations({}, "lab-unit", (), api)
+
+    assert events == ["off"]
+    assert "daily request quotas" in capsys.readouterr().out

@@ -451,6 +451,28 @@ class FamilyLibrarianApi:
         _require_status(response, 200, "Matrix unlink")
         return _object(response.body, "Matrix link status")
 
+    # -- acquisition limits -----------------------------------------------
+
+    def turn_off_default_request_quotas(self) -> bool:
+        """Admin: turn off the household and per-account request quotas, leaving every other limit alone.
+        Changes nothing, and returns False, when someone has saved their own limits (so a hand-tested
+        deployment keeps them) or when the product under test predates acquisition limits."""
+        path = "/api/v1/admin/acquisition/limits"
+        current = self._request("GET", path)
+        # An older product has no such route: an unmatched read answers 404, or 200 with the web client's page.
+        if current.status in (404, 405) or (
+                current.status == 200 and not (isinstance(current.body, dict) and "values" in current.body)):
+            return False
+        _require_status(current, 200, "acquisition limits")
+        if current.body["isCustomized"]:
+            return False
+        values = dict(current.body["values"])
+        for quota in ("globalQuota", "userQuota"):
+            values[quota] = {**values[quota], "unlimited": True, "limit": 0}
+        saved = self._request("PUT", path, json_body={"values": values, "timeZoneId": current.body["timeZoneId"]})
+        _require_status(saved, 200, "turn off daily request quotas")
+        return True
+
     # -- first-time setup -------------------------------------------------
 
     def set_kindle_guidance(self, *, sender_address: str | None, amazon_store: str | None = None) -> bool:

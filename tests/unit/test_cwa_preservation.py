@@ -191,6 +191,9 @@ def test_both_ingest_transports_require_preservation_before_fl_is_wired(monkeypa
             pass
 
     class Api:
+        def turn_off_default_request_quotas(self):
+            return False
+
         def configure_cwa_local(self, **_kwargs):
             assert events == ["preserve"]
             events.append("wire-local")

@@ -118,6 +118,14 @@ image built by an earlier `./lab build`/`./lab up`. Use `--test-group base` to n
 one group, or `--case SEC-02` to run one registered scenario while investigating a
 failure.
 
+Family Librarian limits how many books can be requested per day, and cancelled requests still
+count. Testing would run into that, so every app the lab sets up (suite scenarios, `./lab up`
+and `clean-books`) has the household and per-user daily request quotas turned off through the
+normal admin API. Outstanding limits, concurrency and the pause switches are left alone. To
+test the quotas, save your own values under Settings > Acquisition limits: once anything has
+been saved there, the lab leaves the limits as they are. Older product builds without these
+limits are unaffected.
+
 Automated scenarios enable the sample metadata catalog with
 `FAMILY_LIBRARIAN_DEMO_PROVIDER_ENABLED=true` so their fixed book fixtures can be
 resolved even when the product's Development settings disable it. This override
