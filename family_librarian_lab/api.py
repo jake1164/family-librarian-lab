@@ -863,16 +863,20 @@ class FamilyLibrarianApi:
         _require_status(password, 200, "CWA OPDS password")
 
         if ereader_service_account_password is not None:
-            # Independent of IsIngestConfigured/enablement (CwaStatus.
-            # IsEreaderDeliveryConfigured only needs the username above plus
-            # this password -- confirmed against real code) -- no test-gate
-            # to satisfy first, unlike OPDS enable below.
+            # Credentials are independent of ingest. Newer product builds also
+            # require an explicit Kindle switch and test the saved service login.
             ereader_password = self._request(
                 "PUT",
                 "/api/v1/admin/publishing/cwa/ereader-service-account-password",
                 json_body={"value": ereader_service_account_password},
             )
             _require_status(ereader_password, 200, "CWA e-reader service account password")
+            ereader_settings = _object(ereader_password.body, "CWA e-reader settings")
+            if ereader_settings.get("isEreaderDeliveryEnabled") is False:
+                kindle_enabled = self._request(
+                    "PUT", "/api/v1/admin/publishing/cwa/kindle/enabled", json_body={"enabled": True}
+                )
+                _require_status(kindle_enabled, 200, "CWA Kindle enable and service sign-in test")
 
         # Enabling requires a passing test for this exact saved configuration
         # (docs/01 §12.1.1's enablement invariant) -- test_cwa_ingest()/

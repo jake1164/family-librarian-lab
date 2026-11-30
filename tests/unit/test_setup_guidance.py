@@ -43,6 +43,44 @@ def test_kindle_and_messaging_guidance_use_the_admin_routes():
     assert api.calls[2][2] == {"enabled": True}
 
 
+@pytest.mark.parametrize("kindle_enabled", [None, False, True])
+def test_cwa_fixture_explicitly_enables_kindle_only_when_the_build_reports_it_off(monkeypatch, kindle_enabled):
+    api = FamilyLibrarianApi("http://lab.invalid")
+    calls = []
+    settings = {} if kindle_enabled is None else {"isEreaderDeliveryEnabled": kindle_enabled}
+
+    def request(method, path, **kwargs):
+        calls.append((method, path, kwargs.get("json_body")))
+        return ApiResponse(200, {"succeeded": True, **settings})
+
+    monkeypatch.setattr(api, "_request", request)
+    api.configure_cwa_local(
+        local_ingest_path="/ingest", opds_base_url="http://cwa.invalid", opds_username="catalog",
+        opds_password="fixture-password", ereader_service_account_username="delivery",
+        ereader_service_account_password="fixture-password",
+    )
+    enables = [call for call in calls if call[1].endswith("/kindle/enabled")]
+    assert enables == ([("PUT", "/api/v1/admin/publishing/cwa/kindle/enabled", {"enabled": True})]
+                       if kindle_enabled is False else [])
+    assert calls[-1][1] == "/api/v1/admin/publishing/cwa/enabled"
+
+
+def test_cwa_fixture_does_not_hide_a_failed_kindle_enable(monkeypatch):
+    api = FamilyLibrarianApi("http://lab.invalid")
+
+    def request(method, path, **kwargs):
+        return ApiResponse(400 if path.endswith("/kindle/enabled") else 200,
+                           {"isEreaderDeliveryEnabled": False})
+
+    monkeypatch.setattr(api, "_request", request)
+    with pytest.raises(AssertionError, match="Kindle enable"):
+        api.configure_cwa_local(
+            local_ingest_path="/ingest", opds_base_url="http://cwa.invalid", opds_username="catalog",
+            opds_password="fixture-password", ereader_service_account_username="delivery",
+            ereader_service_account_password="fixture-password",
+        )
+
+
 @pytest.mark.parametrize("status", [404, 405])
 def test_a_build_without_setup_guidance_is_reported_not_failed(status: int):
     api = _RecordingApi(status=status)
