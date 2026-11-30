@@ -45,7 +45,7 @@ If a provider's VPN sidecar container restarts for any reason, the app container
 
 ## Tearing down
 
-`./lab base down` removes provider containers too, via Compose's own `--remove-orphans` (they're "orphans" relative to a down invocation that doesn't pass the provider's overlay file) -- no separate teardown command needed.
+`./lab base down` removes provider containers too, via Compose's own `--remove-orphans` (they're "orphans" relative to a down invocation that doesn't pass the provider's overlay file) -- no separate teardown command needed. Providers deployed as `stacks` are stopped by the same command.
 
 ## Providers that bring their own stack
 
@@ -55,6 +55,20 @@ A provider that needs more than its own container (e.g. an indexer manager and d
 
 - Every service that shares the tunnel uses `network_mode: "service:<vpn>"`, so ports are published on the sidecar (Compose refuses `ports:` combined with `network_mode: service:*`) and any two listeners in the namespace need distinct ports.
 - Anything that has to exist before `up --wait` can succeed (a config file, a directory owned by the right uid) must be created by a run-once init service the dependent container waits on with `condition: service_completed_successfully`. A manual post-`up` setup script cannot work: `up` waits for healthchecks and fails first.
+
+## Providers deployed as separate Compose projects
+
+Use this when the lab should look like a deployment made of several projects, such as a VPN gateway project that other projects join, with some of their services inside it and some on an ordinary network. A registry entry lists them in `stacks`, each with a fixed Compose `project` name and its own complete `compose_file`:
+
+- Order matters. The first stack is the one the others depend on and the last holds `app_service`. Providers that name the same project share it, and must give it the same file.
+- Each file is run on its own, without `compose.base.yaml`, with `lab.env` for interpolation. Relative paths resolve from the file's own directory. `compose_file` on the entry is optional and, if given, is still an overlay of the lab project.
+- Family Librarian is in a different project, so `internal_url` is a port the stack publishes on the lab host, reached by the host's LAN address. The host's own name can resolve to a loopback address inside a container.
+- Cross-project joins use fixed names: `container_name` with `network_mode: "container:<name>"` for a service inside a gateway, and a named network declared `external: true` for a service beside it. A service beside the gateway must not use `depends_on` across projects, so it has to cope with the gateway being absent.
+- Name each project `family-librarian-lab-<something>`, so it is recognisably the lab's.
+
+`up --ep` brings the stacks up before the lab project. Compose does not notice across projects that a gateway container was replaced, so when a provider's first stack changes, the stacks after it are recreated, including the running stacks of providers you did not select that are built on it. `restart-external-provider` recreates the first stack and every running stack built on it; use it after restarting or recreating a gateway by hand. `status` lists each stack. `base down` stops them, dependents first, and keeps their volumes; `base down --all-projects` removes their volumes as it does the lab project's. `base down --project-name <other>` leaves them alone.
+
+Moving an existing provider into stacks changes its volume names, because Compose prefixes them with the project name. To keep its data, either declare each old volume in the new file as `external: true` with the old `name:`, or copy it by hand before the first `up`.
 
 ## Shared VPN and management links
 

@@ -15,7 +15,7 @@ providers:
     branch: main  # optional -- branch to check out on every `up --ep`; omit to stay on the checkout's current branch. `--ep NAME@BRANCH` overrides it.
     compose_file: external-providers/example-provider.local.yaml
     # The address *other* containers (Family Librarian) reach this provider
-    # on. If the provider has a VPN sidecar (network_mode: service:<vpn>),
+    # on. If the app shares a VPN sidecar's namespace (network_mode: service:<vpn>),
     # this must be the sidecar's own service name, not the app's -- the app
     # has no network identity of its own in that case. See the overlay example.
     internal_url: http://example-provider-vpn:8000
@@ -40,3 +40,15 @@ providers:
   #   app_service: a-second-provider-app
   #   source_dir_env: FAMILY_LIBRARIAN_A_SECOND_PROVIDER_SOURCE_DIR
   #   api_key_env: FAMILY_LIBRARIAN_A_SECOND_PROVIDER_API_KEY
+
+  # A provider deployed as Compose projects of its own, for example behind a VPN gateway that is its own
+  # project. See "Providers deployed as separate Compose projects" in docs/02-external-provider-plugins.md.
+  # - name: a-third-provider
+  #   repo_url: git@github.com:you/a-third-provider.git
+  #   stacks:  # in start order; the first is what the others depend on, the last holds app_service
+  #     - {project: family-librarian-lab-gateway, compose_file: external-providers/gateway.stack.local.yaml}
+  #     - {project: family-librarian-lab-third, compose_file: external-providers/a-third-provider.stack.local.yaml}
+  #   internal_url: http://192.0.2.10:19000  # a published port on the lab host's LAN address
+  #   app_service: a-third-provider-app
+  #   source_dir_env: FAMILY_LIBRARIAN_A_THIRD_PROVIDER_SOURCE_DIR
+  #   api_key_env: FAMILY_LIBRARIAN_A_THIRD_PROVIDER_API_KEY

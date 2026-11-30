@@ -84,6 +84,14 @@ EXTERNAL_PROVIDERS_REGISTRY_FILE = "external-providers.local.yaml"
 
 
 @dataclass(slots=True, frozen=True)
+class ProviderStack:
+    """A Compose project of its own that a provider is deployed as, outside the lab project."""
+
+    project: str
+    compose_file: str
+
+
+@dataclass(slots=True, frozen=True)
 class ProviderConfig:
     """One entry from external-providers.local.yaml (gitignored, never
     committed -- see that file's own comments for the full field reference).
@@ -93,7 +101,8 @@ class ProviderConfig:
     untracked registry and dropping in its own untracked Compose overlay."""
 
     name: str
-    compose_file: str
+    # The provider's overlay in the lab project. None when it is deployed entirely as `stacks`.
+    compose_file: str | None
     internal_url: str
     app_service: str
     repo_url: str | None = None
@@ -120,6 +129,23 @@ class ProviderConfig:
     # a volume `<project>_<key>`, so a renamed key would silently bind an empty volume. `up --ep` copies the
     # old volume's content into the new one first (see _migrate_provider_volumes) and never deletes the old.
     volume_migrations: list[dict[str, str]] | None = None
+    # Compose projects of their own, in start order, for a deployment that is not one project: for example a
+    # VPN gateway project that other projects join. The first is the one the rest depend on; the last holds
+    # app_service. Two providers naming the same project share it.
+    stacks: tuple[ProviderStack, ...] | None = None
+
+
+def _load_stacks(entry: dict) -> tuple[ProviderStack, ...] | None:
+    declared = entry.get("stacks")
+    if not declared:
+        return None
+    stacks = tuple(ProviderStack(project=item["project"], compose_file=item["compose_file"]) for item in declared)
+    for stack in stacks:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", stack.project):
+            raise SystemExit(
+                f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: {stack.project!r} is not a valid Compose project name."
+            )
+    return stacks
 
 
 def _load_provider_registry() -> dict[str, ProviderConfig]:
@@ -129,9 +155,11 @@ def _load_provider_registry() -> dict[str, ProviderConfig]:
     providers: dict[str, ProviderConfig] = {}
     for entry in data.get("providers", []):
         try:
+            stacks = _load_stacks(entry)
             cfg = ProviderConfig(
                 name=entry["name"],
-                compose_file=entry["compose_file"],
+                compose_file=entry.get("compose_file") if stacks else entry["compose_file"],
+                stacks=stacks,
                 internal_url=entry["internal_url"],
                 app_service=entry["app_service"],
                 repo_url=entry.get("repo_url"),
@@ -149,7 +177,8 @@ def _load_provider_registry() -> dict[str, ProviderConfig]:
         except KeyError as exc:
             raise SystemExit(
                 f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: a provider entry is missing required field {exc}. "
-                "Required: name, compose_file, internal_url, app_service."
+                "Required: name, internal_url, app_service, and compose_file or stacks "
+                "(each stack with project and compose_file)."
             ) from None
         providers[cfg.name] = cfg
     return providers
@@ -214,10 +243,127 @@ def _provider_compose_files(providers: Sequence[ProviderConfig]) -> list[Path]:
     files: list[Path] = []
     for provider in providers:
         for relative in (*(provider.supporting_compose_files or ()), provider.compose_file):
+            if relative is None:
+                continue
             path = REPO_ROOT / relative
             if path not in files:
                 files.append(path)
     return files
+
+
+def _provider_stacks(providers: Sequence[ProviderConfig]) -> list[ProviderStack]:
+    """Every stack the given providers need, each project once, in the order listed."""
+    stacks: dict[str, ProviderStack] = {}
+    for provider in providers:
+        for stack in provider.stacks or ():
+            known = stacks.setdefault(stack.project, stack)
+            if known != stack:
+                raise SystemExit(
+                    f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: project {stack.project!r} is given two different files "
+                    f"({known.compose_file} and {stack.compose_file})."
+                )
+    return list(stacks.values())
+
+
+def _app_project(provider: ProviderConfig, lab_project: str) -> str:
+    """The Compose project holding the provider's app service."""
+    return provider.stacks[-1].project if provider.stacks else lab_project
+
+
+def _set_provider_source_env(values: dict[str, str], providers: Sequence[ProviderConfig]) -> None:
+    """For commands that read a stack's file without checking anything out: name the existing checkouts."""
+    for provider in providers:
+        if not provider.repo_url or not provider.source_dir_env or values.get(provider.source_dir_env):
+            continue
+        source_dir = lab_common.repo_dir(key=provider.name)
+        if not source_dir.is_dir():
+            continue
+        values[provider.source_dir_env] = str(source_dir)
+        values.update(_provider_build_stamp(provider, source_dir))
+
+
+def _stack_compose(
+    values: dict[str, str], stack: ProviderStack, *arguments: str, capture: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    return _compose(
+        values, stack.project, *arguments, profiles=(), base_file=REPO_ROOT / stack.compose_file, capture=capture,
+    )
+
+
+def _run_stack_or_exit(values: dict[str, str], stack: ProviderStack, *arguments: str) -> None:
+    result = _stack_compose(values, stack, *arguments)
+    if result.returncode:
+        raise RuntimeError(
+            f"`docker compose {' '.join(arguments)}` failed for stack {stack.project!r} "
+            f"(exit {result.returncode}); see output above."
+        )
+
+
+def _stack_container_ids(stack: ProviderStack) -> frozenset[str]:
+    """Asked of Docker by project label, so it needs neither the stack's file nor its variables."""
+    result = _docker("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={stack.project}")
+    if result.returncode:
+        raise SystemExit(f"Could not list containers of stack {stack.project!r}: {result.stderr.strip()}")
+    return frozenset(result.stdout.split())
+
+
+def _up_stacks(
+    values: dict[str, str], providers: Sequence[ProviderConfig], registry_providers: Sequence[ProviderConfig] = (),
+) -> None:
+    """Bring the providers' stacks up in order.
+
+    A container that joins another container's network is tied to the one that existed when it started, and
+    Compose does not notice across projects. So once a provider's first stack changes, the stacks that
+    provider lists after it are recreated, and so are the running stacks of any other configured provider
+    built on the same first stack."""
+    changed: set[str] = set()
+    selected = _provider_stacks(providers)
+    for stack in selected:
+        base_changed = any(
+            provider.stacks[0].project in changed
+            for provider in providers
+            if provider.stacks and stack in provider.stacks[1:]
+        )
+        before = _stack_container_ids(stack)
+        flags = ("--force-recreate",) if base_changed and before else ()
+        print(f"Bringing up stack {stack.project}...", flush=True)
+        _run_stack_or_exit(values, stack, "up", "--detach", "--build", "--wait", *flags)
+        if _stack_container_ids(stack) != before:
+            changed.add(stack.project)
+
+    others = [other for other in registry_providers if other.stacks and other.stacks[0].project in changed]
+    stranded = [
+        stack for stack in _provider_stacks(others)
+        if stack not in selected and _stack_container_ids(stack)
+    ]
+    if stranded:
+        _set_provider_source_env(values, others)
+    for stack in stranded:
+        print(f"Recreating stack {stack.project}: what it joins was replaced.", flush=True)
+        _run_stack_or_exit(values, stack, "up", "--detach", "--force-recreate", "--wait")
+
+
+def _down_stacks(values: dict[str, str], *, volumes: bool = False) -> list[str]:
+    """Stop every configured stack that has containers, dependents first. Returns the project names."""
+    providers = list(_load_provider_registry().values())
+    stopped: list[str] = []
+    for stack in reversed(_provider_stacks(providers)):
+        if not _stack_container_ids(stack):
+            continue
+        _set_provider_source_env(values, providers)
+        _run_stack_or_exit(values, stack, "down", "--remove-orphans", *(("--volumes",) if volumes else ()))
+        stopped.append(stack.project)
+    return stopped
+
+
+def _stack_status(values: dict[str, str], stack: ProviderStack) -> tuple[dict[str, object], list[str]]:
+    """One stack's service states, and the table `status` prints for it."""
+    if not _stack_container_ids(stack):
+        return {}, [f"Stack {stack.project}: not running"]
+    result = _stack_compose(values, stack, "ps", "--all", "--format", "json", capture=True)
+    if result.returncode:
+        return {}, [f"Stack {stack.project}: could not be read ({result.stderr.strip().splitlines()[-1:]})"]
+    return _services_from_ps(result.stdout), _status_service_lines(result.stdout, heading=f"Stack {stack.project}:")
 
 
 def _providers_sharing_vpn(provider: ProviderConfig, registry_providers: Sequence[ProviderConfig]) -> list[ProviderConfig]:
@@ -401,7 +547,7 @@ def _build_revision_lines(project_name: str, providers: Sequence[ProviderConfig]
     lines.append(f"  family-librarian  {family_librarian or 'unknown'}  (checkout; image is built from it)")
     for provider in providers:
         checkout = lab_common.git_commit(lab_common.repo_dir(key=provider.name))
-        running = _running_image_revision(project_name, provider.app_service)
+        running = _running_image_revision(_app_project(provider, project_name), provider.app_service)
         label = f"  {provider.name:<16}  {(checkout or 'unknown')[:7]}  "
         if running is None:
             lines.append(f"{label}not running")
@@ -677,6 +823,7 @@ def _compose(
     *arguments: str,
     profiles: Sequence[str] = (PROFILE,),
     extra_compose_files: Sequence[Path] = (),
+    base_file: Path | None = None,
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
@@ -689,7 +836,7 @@ def _compose(
         "--project-name",
         project_name,
         "--file",
-        str(COMPOSE_FILE),
+        str(base_file or COMPOSE_FILE),
     ]
     for extra_file in extra_compose_files:
         command += ["--file", str(extra_file)]
@@ -1463,10 +1610,9 @@ def _capture_result(values: dict[str, str], project_name: str, checks: dict[str,
     return result_path
 
 
-def _compose_service_health(values: dict[str, str], project_name: str) -> tuple[dict[str, object], bool]:
-    result = _compose(values, project_name, "ps", "--all", "--format", "json", profiles=ALL_PROFILES, capture=True)
+def _services_from_ps(compose_ps: str) -> dict[str, object]:
     services: dict[str, object] = {}
-    for row in lab_common.parse_compose_ps_json(result.stdout):
+    for row in lab_common.parse_compose_ps_json(compose_ps):
         if not isinstance(row, dict):
             continue
         service = row.get("Service")
@@ -1476,6 +1622,12 @@ def _compose_service_health(values: dict[str, str], project_name: str) -> tuple[
                 "health": row.get("Health"),
                 "exit_code": row.get("ExitCode"),
             }
+    return services
+
+
+def _compose_service_health(values: dict[str, str], project_name: str) -> tuple[dict[str, object], bool]:
+    result = _compose(values, project_name, "ps", "--all", "--format", "json", profiles=ALL_PROFILES, capture=True)
+    services = _services_from_ps(result.stdout)
 
     # No "clamav" entry: it's a separate, suite-shared container outside
     # this project now (see compose.base.yaml's `clamav` service comment) --
@@ -1525,7 +1677,7 @@ def _readiness(values: dict[str, str], project_name: str) -> tuple[dict[str, obj
     return checks, passed
 
 
-def _status_service_lines(compose_ps: str) -> list[str]:
+def _status_service_lines(compose_ps: str, *, heading: str = "Lab services:") -> list[str]:
     """Render Compose's JSON into the small service inventory `status` needs.
 
     Compose's JSON includes command lines, labels, mounts, and image metadata.
@@ -1535,7 +1687,7 @@ def _status_service_lines(compose_ps: str) -> list[str]:
     """
     entries = [entry for entry in lab_common.parse_compose_ps_json(compose_ps) if isinstance(entry, dict)]
     if not entries:
-        return ["Lab services: none"]
+        return [f"{heading} none"]
 
     rows: list[tuple[str, str, str, str, str]] = []
     for entry in entries:
@@ -1561,7 +1713,7 @@ def _status_service_lines(compose_ps: str) -> list[str]:
 
     headings = ("SERVICE", "STATE", "HEALTH", "STATUS", "PORTS")
     widths = [max(len(heading), *(len(row[index]) for row in rows)) for index, heading in enumerate(headings)]
-    lines = ["Lab services:", "  " + "  ".join(heading.ljust(widths[index]) for index, heading in enumerate(headings))]
+    lines = [heading, "  " + "  ".join(column.ljust(widths[index]) for index, column in enumerate(headings))]
     lines.extend("  " + "  ".join(value.ljust(widths[index]) for index, value in enumerate(row)) for row in rows)
     return lines
 
@@ -1576,7 +1728,9 @@ def _provider_state(checks: dict[str, object], provider: ProviderConfig) -> str:
     return f"degraded (not running: {', '.join(down)})" if down else "running"
 
 
-def _status_provider_lines(checks: dict[str, object]) -> list[str]:
+def _status_provider_lines(
+    checks: dict[str, object], stack_services: dict[str, dict[str, object]] | None = None,
+) -> list[str]:
     """External-provider plugins from external-providers.local.yaml.
 
     Container state comes from the same Compose query _readiness() already
@@ -1591,7 +1745,13 @@ def _status_provider_lines(checks: dict[str, object]) -> list[str]:
         return []
     lines = ["External providers:"]
     for provider in sorted(providers.values(), key=lambda p: p.name):
-        state = _provider_state(checks, provider)
+        if provider.stacks:
+            services: dict[str, object] = {}
+            for stack in provider.stacks:
+                services.update((stack_services or {}).get(stack.project, {}))
+            state = _provider_state({"compose_services": services}, provider)
+        else:
+            state = _provider_state(checks, provider)
         lines.append(f"  {provider.name}: {state} -- {provider.internal_url}")
     return lines
 
@@ -3236,7 +3396,8 @@ def handle_up(args: argparse.Namespace, config: object) -> int:
         extra_compose_files = _provider_compose_files(providers)
         project_name = lab_common.project_name()
         for provider in providers:
-            _migrate_provider_volumes(provider, project_name)
+            _migrate_provider_volumes(provider, _app_project(provider, project_name))
+        _up_stacks(values, providers, list(_load_provider_registry().values()))
         profiles = (PROFILE, *args.profile)
         # With --ep, only the selected providers' overlays are loaded, so any other provider already running
         # in this project looks like an orphan to Compose and --remove-orphans would stop it. `base down` is
@@ -3304,7 +3465,15 @@ def handle_status(args: argparse.Namespace, config: object) -> int:
             ),
             cwa_relay_is_real=bool(values.get("FAMILY_LIBRARIAN_CWA_SMTP_HOST")),
         )
-    provider_lines = _status_provider_lines(checks)
+    registry_providers = list(_load_provider_registry().values())
+    _set_provider_source_env(values, registry_providers)
+    stack_services: dict[str, dict[str, object]] = {}
+    for stack in _provider_stacks(registry_providers):
+        stack_services[stack.project], stack_lines = _stack_status(values, stack)
+        print(flush=True)
+        for line in stack_lines:
+            print(line, flush=True)
+    provider_lines = _status_provider_lines(checks, stack_services)
     if provider_lines:
         print(flush=True)
         for line in provider_lines:
@@ -3327,6 +3496,11 @@ def handle_down(args: argparse.Namespace, config: object) -> int:
         _down_all_projects(values)
         return 0
     project_name = _project_name(values, args.project_name, unique=False)
+    # Provider stacks have fixed project names and belong to the standard lab, not to another project
+    # named on the command line.
+    if project_name == lab_common.project_name():
+        for stopped in _down_stacks(values):
+            print(f"Provider stack stopped: {stopped}", flush=True)
     _run_or_exit(values, project_name, "down", "--remove-orphans", profiles=ALL_PROFILES)
     # `./lab up` starts the shared ClamAV container (ensure_shared_clamav())
     # outside this project -- ALL_PROFILES above never reaches it, so it
@@ -4102,12 +4276,20 @@ def handle_sync_external_provider_metadata(args: argparse.Namespace, config: obj
     values = _load_lab_env()
     project_name = lab_common.project_name()
     extra_compose_files = _provider_compose_files([provider])
+
+    def run_in_app(command: Sequence[str]) -> None:
+        if provider.stacks:
+            _set_provider_source_env(values, list(_load_provider_registry().values()))
+            _run_stack_or_exit(values, provider.stacks[-1], "exec", provider.app_service, *command)
+        else:
+            _run_or_exit(values, project_name, "exec", provider.app_service, *command, extra_compose_files=extra_compose_files)
+
     if provider.sync_command:
         print(f"Running metadata sync for {provider.name!r} (can take a long time against real data)...", flush=True)
-        _run_or_exit(values, project_name, "exec", provider.app_service, *provider.sync_command, extra_compose_files=extra_compose_files)
+        run_in_app(provider.sync_command)
     if provider.rebuild_command:
         print(f"Rebuilding metadata index for {provider.name!r}...", flush=True)
-        _run_or_exit(values, project_name, "exec", provider.app_service, *provider.rebuild_command, extra_compose_files=extra_compose_files)
+        run_in_app(provider.rebuild_command)
     print(f"Metadata sync complete for {provider.name!r}.", flush=True)
     return 0
 
@@ -4127,6 +4309,23 @@ def handle_restart_external_provider(args: argparse.Namespace, config: object) -
     provider = _require_provider(args.ep)
     values = _load_lab_env()
     project_name = lab_common.project_name()
+    if provider.stacks:
+        registry_providers = list(_load_provider_registry().values())
+        base = provider.stacks[0].project
+        # Everything built on the same first stack is stranded with it, so all of those are recreated.
+        group = [provider, *(
+            other for other in registry_providers
+            if other.name != provider.name and other.stacks and other.stacks[0].project == base
+        )]
+        _set_provider_source_env(values, registry_providers)
+        recreated: list[str] = []
+        for stack in _provider_stacks(group):
+            if stack.project != base and not _stack_container_ids(stack):
+                continue
+            _run_stack_or_exit(values, stack, "up", "--detach", "--force-recreate", "--wait")
+            recreated.append(stack.project)
+        print(f"Recreated {', '.join(recreated)} for provider {provider.name!r}.", flush=True)
+        return 0
     # Recreating a shared sidecar strands every provider behind it, not just the one named, so the whole
     # group is restarted and its overlays loaded.
     group = _providers_sharing_vpn(provider, list(_load_provider_registry().values()))
@@ -4165,6 +4364,11 @@ def _down_all_projects(values: dict[str, str]) -> None:
     (someone's own separate, non-lab dev stack for the product itself) --
     matching on "family-librarian" without the "-lab" would sweep that too.
     """
+    # Provider stacks first, from their own files and dependents first.
+    stack_names = _down_stacks(values, volumes=True)
+    for name in stack_names:
+        print(f"Tore down provider stack {name}.", flush=True)
+
     result = subprocess.run(
         ["docker", "compose", "ls", "--all", "--format", "json"], capture_output=True, text=True, check=False
     )
