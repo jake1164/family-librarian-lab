@@ -15,6 +15,26 @@ services:
       timeout: 3s
       retries: 15
 
+  # Supervised-acquisition test runtime of an external provider (clients.SUPERVISED_PROVIDER_*): the provider's real
+  # routes, authorization, worker, staging and output streaming over synthetic doubles, plus an authenticated /test/*
+  # control plane. Never the provider's production image. Build both images from the provider's source first (its
+  # test Dockerfile documents the two commands) and name the second in lab.env. Its own profile so no other group
+  # needs the image; the provider keeps its case state under /data/lab, which is disposable.
+  supervised-provider-fixture:
+    profiles: [supervised-provider]
+    # A default, not a required variable: Compose interpolates every service whatever its profile, so a required
+    # variable here would break every other group. The default is a local tag nothing publishes, so an image that was
+    # not built and named in lab.env fails to start with a clear "not found" rather than running something else.
+    image: ${FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE:-supervised-provider-runtime:lab}
+    pull_policy: never
+    environment:
+      # Read by the image's own health check; it must be the key the test runtime is started with.
+      FL_PROVIDER_API_KEY: "${FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_API_KEY:-flp-test-provider-key-0123456789}"
+    tmpfs:
+      - /data/lab:mode=0777
+    ports:
+      - "127.0.0.1:${FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_HOST_PORT:-18093}:9700"
+
   postgres:
     # Per-scenario database server. `lab run` normally leaves it out by
     # setting FAMILY_LIBRARIAN_LOCAL_DB_PROFILE to a profile nobody enables,

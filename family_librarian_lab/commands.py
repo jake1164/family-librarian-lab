@@ -57,6 +57,7 @@ ALL_PROFILES = (
     # failing EXTPROV-02..04 at `up` (2026-09-30).
     clients.EXTERNAL_PROVIDER_PROFILE,
     clients.SEARCH_REVIEW_PROFILE,
+    clients.SUPERVISED_PROVIDER_PROFILE,
 )
 EXTERNAL_PROVIDER_FIXTURE_SERVICE = "external-provider-fixture"
 #: Every compose service built from FAMILY_LIBRARIAN_SOURCE_DIR; `lab run`
@@ -2574,6 +2575,14 @@ class _BaseScenario:
         return clients.SearchReviewControl(_client_host_base(
             self._values, clients.SEARCH_REVIEW_DEFAULT_HOST_PORT, "FAMILY_LIBRARIAN_SEARCH_REVIEW_HOST_PORT"
         ))
+
+    def supervised_provider_control(self) -> clients.SupervisedProviderControl:
+        return clients.SupervisedProviderControl(
+            _client_host_base(
+                self._values, clients.SUPERVISED_PROVIDER_DEFAULT_HOST_PORT, "FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_HOST_PORT"
+            ),
+            self._values.get(clients.SUPERVISED_PROVIDER_API_KEY_ENV) or "flp-test-provider-key-0123456789",
+        )
 
     def __enter__(self) -> "_BaseScenario":
         # A plain-text, unconditionally-printed marker: every case's own

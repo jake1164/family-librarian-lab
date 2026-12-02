@@ -770,6 +770,44 @@ class FamilyLibrarianApi:
         _require_status(response, 200, "external provider connection test")
         return _object(response.body, "external provider")
 
+    def set_external_provider_fallback_search(
+        self, external_provider_id: str, enabled: bool, grace_minutes: int
+    ) -> ApiResponse:
+        """The per-source "Supervised searches" switch and its inconclusive-source grace (administrator only)."""
+        return self._request(
+            "PUT", f"/api/v1/admin/external-providers/{external_provider_id}/fallback-search",
+            json_body={"enabled": enabled, "graceMinutes": grace_minutes},
+        )
+
+    def supervised_search_now(self, request_id: str, format_id: str) -> ApiResponse:
+        return self._request(
+            "POST", f"/api/v1/admin/requests/{request_id}/formats/{format_id}/supervised-searches", data=b"",
+            timeout=120,
+        )
+
+    def supervised_searches(self, request_id: str) -> dict[str, Any]:
+        response = self._request("GET", f"/api/v1/admin/requests/{request_id}/supervised-searches")
+        _require_status(response, 200, "supervised searches")
+        return _object(response.body, "supervised searches")
+
+    def provider_approvals(self, request_id: str) -> dict[str, Any]:
+        """What the request's waiting provider jobs offer now, and the record of approvals so far."""
+        response = self._request("GET", f"/api/v1/admin/requests/{request_id}/approvals")
+        _require_status(response, 200, "provider approvals")
+        return _object(response.body, "provider approvals")
+
+    def approve_provider_copy(
+        self, job_id: str, offer_id: str, action_id: str, *, confirmed: bool = True, acknowledged: bool = False
+    ) -> ApiResponse:
+        return self._request(
+            "POST", f"/api/v1/admin/requests/provider-interactions/{job_id}/approve", timeout=60,
+            json_body={"offerId": offer_id, "actionId": action_id, "confirmed": confirmed, "acknowledged": acknowledged},
+        )
+
+    def check_provider_copy(self, job_id: str) -> ApiResponse:
+        return self._request(
+            "POST", f"/api/v1/admin/requests/provider-interactions/{job_id}/check", data=b"", timeout=60)
+
     def upload_manual_epub(self, request_id: str, format_id: str, content: bytes, filename: str) -> ApiResponse:
         return self._upload_manual_file(request_id, format_id, content, filename)
 
@@ -778,7 +816,7 @@ class FamilyLibrarianApi:
 
     def acquire_direct(
         self, request_id: str, format_id: str, provider_id: str, provider_result_id: str,
-        *, confirm_low_confidence_match: bool = False,
+        *, confirm_low_confidence_match: bool = False, supervised_search: bool = False,
     ) -> ApiResponse:
         """Use the same direct-acquisition route as the admin UI.
 
@@ -794,7 +832,9 @@ class FamilyLibrarianApi:
         concern (collection/sample/abridgement) at the same time. Pass it only
         when the match-confidence gate is the one under test.
         """
-        query = "?confirmLowConfidenceMatch=true" if confirm_low_confidence_match else ""
+        flags = [name for name, on in (("confirmLowConfidenceMatch", confirm_low_confidence_match),
+                                       ("supervisedSearch", supervised_search)) if on]
+        query = "?" + "&".join(f"{name}=true" for name in flags) if flags else ""
         return self._request(
             "POST",
             f"/api/v1/admin/requests/{request_id}/formats/{format_id}/direct-acquisitions/"

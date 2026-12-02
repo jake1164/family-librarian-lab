@@ -16,7 +16,8 @@ from uuid import uuid4
 from family_librarian_lab.api import ApiResponse, FamilyLibrarianApi
 
 
-WARM_GROUPS = frozenset({"candidate-triage", "artifact-decision", "artifact-release", "artifact-excerpt"})
+WARM_GROUPS = frozenset({
+    "candidate-triage", "artifact-decision", "artifact-release", "artifact-excerpt", "supervised-provider"})
 # Audited exceptions. New suites must select a reset contract or justify a cold lifecycle.
 FRESH_GROUP_REASONS = {
     "base-security": "Bootstrap and scanner/security fault isolation.",

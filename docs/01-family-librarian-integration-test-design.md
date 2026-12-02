@@ -328,6 +328,32 @@ The `matrix` profile's fixture is Continuwuity (`ghcr.io/continuwuity/continuwui
 
 Full detail lives in `test_matrix.py`'s own module docstring — read that before extending this profile.
 
+### 11. Supervised external-provider test runtime
+
+The `supervised-provider` group uses a separately built test image containing the
+provider's real HTTP routes, authorization, worker and staging, with synthetic
+eligibility and downloader responses. It does not enable a production eligibility
+reader or contact an acquisition source. See [test-runtime setup](02-external-provider-plugins.md).
+
+One warm application/database/runtime stack serves the group. Between cases the
+shared reset retires requests and provider jobs, clears the destination, and calls
+the runtime's authenticated reset. Each case uses a new provider registration and
+job identity; unresolved submissions block reset. No per-case container restart.
+
+| Case | Required behavior |
+|---|---|
+| SUP-01 | An already eligible approved copy crosses real FL validation and reaches CWA; staged bytes match the original and the processing file is independent. |
+| SUP-02 | A free-only approval adds nothing while counted; fresh free eligibility completes delivery without another approval. |
+| SUP-03 | Counted override requires its separate acknowledgement before one download and delivery. |
+| SUP-04 | Expiry uses no failed attempt and retains the copy; selecting it again creates a new job and offer. |
+| SUP-05 | Invalidation releases the format without failure; actions return only after explicit source-policy restoration. |
+| SUP-06 | An uncertain add that exists is reconciled and adopted, with exactly one add and no failure. |
+| SUP-07 | Confirmed absence permits a fresh eligibility check and one retry within the window, with exactly two adds total. |
+
+Retain exact-count and negative assertions when repeating or reordering the group.
+These are simulated-source integration cases; a passing run establishes no live
+source eligibility, account behavior or seeding acceptance.
+
 ## CWA correctness tests that should be introduced with product fixes
 
 These are required conformance tests, but they should not be declared green against the current implementation merely because the lab can work around the problem. The product architecture identifies these as current gaps.

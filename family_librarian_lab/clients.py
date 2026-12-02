@@ -170,6 +170,17 @@ EXTERNAL_PROVIDER_PROFILE = "external-provider"
 EXTERNAL_PROVIDER_SERVICE = "external-provider-fixture"
 EXTERNAL_PROVIDER_INTERNAL_URL = "http://external-provider-fixture:8080"
 EXTERNAL_PROVIDER_DEFAULT_HOST_PORT = 18091
+# A provider's supervised-acquisition test runtime: the real provider routes, authorization, worker, staging and
+# output streaming against synthetic doubles, with an authenticated /test/* control plane that the production image
+# does not contain. The image is built from the provider's own source (see docs/02) and named by the variable below;
+# nothing here names or contacts a real source. Its own profile and group, not the sample provider's profile: that
+# profile is shared by suites that must not need this image.
+SUPERVISED_PROVIDER_PROFILE = "supervised-provider"
+SUPERVISED_PROVIDER_SERVICE = "supervised-provider-fixture"
+SUPERVISED_PROVIDER_INTERNAL_URL = "http://supervised-provider-fixture:9700"
+SUPERVISED_PROVIDER_DEFAULT_HOST_PORT = 18093
+SUPERVISED_PROVIDER_IMAGE_ENV = "FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE"
+SUPERVISED_PROVIDER_API_KEY_ENV = "FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_API_KEY"
 SEARCH_REVIEW_PROFILE = "search-review"
 SEARCH_REVIEW_INTERNAL_URL = "http://search-review-fixture:8080"
 SEARCH_REVIEW_DEFAULT_HOST_PORT = 18092
@@ -356,6 +367,35 @@ class SearchReviewControl:
         if status != 200:
             raise AssertionError(f"Search fixture state returned HTTP {status}: {body!r}")
         return json.loads(body)
+
+
+class SupervisedProviderControl:
+    """Control plane of the supervised-provider test runtime (`/test/*`); authenticated like the provider itself.
+
+    `reset` retires the previous case and starts a fresh one without a container restart; it returns 409 while a
+    submission from the previous case is unresolved, which a case must not paper over."""
+
+    def __init__(self, host_base_url: str, api_key: str) -> None:
+        self.host_base_url = host_base_url.rstrip("/")
+        self._api_key = api_key
+
+    def _call(self, method: str, path: str, body: object | None = None) -> dict[str, Any]:
+        status, raw = _http(
+            f"{self.host_base_url}{path}", method=method, json_body=body, bearer_token=self._api_key, timeout=30.0)
+        if status != 200:
+            raise AssertionError(f"Supervised provider {method} {path} returned HTTP {status}: {raw[:300]!r}")
+        return json.loads(raw)
+
+    def reset(self, epub: bytes, *, release_title: str, factor: float) -> dict[str, Any]:
+        return self._call("POST", "/test/reset", {
+            "epubBase64": base64.b64encode(epub).decode("ascii"), "releaseTitle": release_title, "factor": factor})
+
+    def control(self, **changes: object) -> dict[str, Any]:
+        """factor, advanceSeconds, invalidate, available, addOutcome and recover, as the runtime defines them."""
+        return self._call("POST", "/test/control", changes)
+
+    def state(self) -> dict[str, Any]:
+        return self._call("GET", "/test/state")
 
 
 class SampleProviderControl:

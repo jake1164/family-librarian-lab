@@ -79,3 +79,15 @@ When providers share a VPN, declare its Compose service in one local supporting 
 ## Renaming a provider
 
 Rename the registry `name` (the canonical `--ep` value) and list the old spelling under `aliases`. Compose derives a volume's name from its key, so renaming a key in the overlay would silently bind an empty new volume and the provider's persistent state would appear lost. To rename one safely, rename the key in the overlay and list it under `volume_migrations`. On the next `up --ep`, the lab stops the provider app, copies the old volume's content into the new one (created with the Compose labels), verifies file hashes, modes and owners match, and writes a `.lab-migrated-from-<old key>` marker in the new volume. The old volume is never modified or deleted; it is the rollback copy (remove it by hand once you are satisfied). The step is a no-op once the marker exists, and it refuses to run if the new volume already holds data the lab did not migrate or if another container uses the old volume. A renamed `name` also lands the source in a new keyed checkout (`repos/keyed/<new-name>`); the old one is left in place for rollback. Registration with Family Librarian is keyed by its own provider id and is not touched by a registry rename -- change the display label with the admin UI instead of re-running `register-external-provider`, which would create a second registration.
+
+## Supervised approval group (`supervised-provider`)
+
+`./lab run --test-group supervised-provider` proves the approval workflow end to end across the product boundary: FL's supervised search, an administrator's approval, the provider's eligibility checks and downloader (both simulated), the provider's independent staging, and FL's validation and delivery to CWA. It uses the provider's own supervised **test runtime**, never its production image, and never a real source. Eligibility is whatever each case sets through the runtime's authenticated `/test/*` controls (`reset`, `control`, `state`).
+
+Before the first run, build the two images from the provider's source (its test Dockerfile documents the commands) and set, in `lab.env`:
+
+- `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE` -- the test runtime image you built (default `supervised-provider-runtime:lab`). It is never pulled; if it does not exist locally the group fails to start.
+- `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_API_KEY` -- optional; only if the image is started with a key other than its fixture default. It must match what the image's health check reads.
+- `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_HOST_PORT` -- optional host port for the controls (default 18093).
+
+The group is warm: one stack for all cases, the previous case's requests and jobs retired and CWA emptied before each, and a runtime `reset` that does not restart the container (it returns 409 while a submission is unresolved, which fails the case). The runtime exposes no eligibility reader of its own to production: the production image keeps its fail-closed reader.

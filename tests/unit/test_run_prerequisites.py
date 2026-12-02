@@ -253,6 +253,7 @@ def test_all_registered_suites_have_audited_profiles_and_fixture_setup(monkeypat
         "artifact-decision": {"search-review", "cwa-local"},
         "artifact-release": {"search-review", "cwa-local"},
         "artifact-excerpt": {"search-review", "cwa-local"},
+        "supervised-provider": {"supervised-provider", "cwa-local"},
     }
     suites = commands.discover_suites(commands.TESTS_ROOT)
     assert {s.name for s in suites} == expected_profiles.keys(), "Audit prerequisites when registering a new suite"
