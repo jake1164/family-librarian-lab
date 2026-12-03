@@ -97,7 +97,8 @@ def test_the_run_summary_names_both_commits_and_any_replaced_cwa(monkeypatch, tm
     monkeypatch.setattr(commands.lab_common, "repo_current_branch", lambda: "feature/example")
     monkeypatch.setattr(commands.lab_common, "repo_head_commit", lambda **_: "product1")
     monkeypatch.setattr(commands.lab_common, "git_commit", lambda *_, **__: "labrepo2")
-    arguments = SimpleNamespace(target=None, skip_build=True, yes=True, test_group="all", case=None, keep=False)
+    arguments = SimpleNamespace(target=None, skip_build=True, yes=True, test_group="all", case=None, keep=False,
+                                supervised_ref=None)
 
     commands.handle_run(arguments, None)
 

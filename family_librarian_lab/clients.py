@@ -180,6 +180,8 @@ SUPERVISED_PROVIDER_SERVICE = "supervised-provider-fixture"
 SUPERVISED_PROVIDER_INTERNAL_URL = "http://supervised-provider-fixture:9700"
 SUPERVISED_PROVIDER_DEFAULT_HOST_PORT = 18093
 SUPERVISED_PROVIDER_IMAGE_ENV = "FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE"
+#: What compose.base.yaml runs when the variable above is unset; a local tag nothing publishes.
+SUPERVISED_PROVIDER_DEFAULT_IMAGE = "supervised-provider-runtime:lab"
 SUPERVISED_PROVIDER_API_KEY_ENV = "FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_API_KEY"
 SEARCH_REVIEW_PROFILE = "search-review"
 SEARCH_REVIEW_INTERNAL_URL = "http://search-review-fixture:8080"

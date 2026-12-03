@@ -32,6 +32,12 @@ providers:
     # aliases: [former-name]  # optional -- old --ep spellings kept after renaming `name`; each prints one deprecation warning
     sync_command: ["python", "-m", "app.metadata.sync"]  # optional -- omit if this provider has no sync step
     rebuild_command: ["python", "-m", "app.metadata.rebuild"]  # optional -- omit if this provider has no rebuild step
+    # Optional -- only for the one provider whose source can build a supervised-acquisition test runtime. `lab run`
+    # then builds the provider's production image and this test layer on top of it before the supervised-provider
+    # suite (and the warm suites that share its stack) start. `--supervised-ref BRANCH` overrides `branch:` for one run.
+    # supervised_runtime:
+    #   dockerfile: tests/Dockerfile.supervised-runtime  # test layer, a path inside the provider's repo
+    #   base_build_arg: PROVIDER_BASE                    # build argument that receives the provider's production image
 
   # - name: a-second-provider
   #   repo_url: git@github.com:you/a-second-provider.git

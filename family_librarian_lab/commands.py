@@ -134,6 +134,11 @@ class ProviderConfig:
     # VPN gateway project that other projects join. The first is the one the rest depend on; the last holds
     # app_service. Two providers naming the same project share it.
     stacks: tuple[ProviderStack, ...] | None = None
+    # Declares that this provider's source can build a supervised-acquisition test runtime for the
+    # `supervised-provider` suite (see _ensure_supervised_provider_image): `dockerfile` is the test layer, a path
+    # inside the provider's repo, and `base_build_arg` is the build argument that layer takes the provider's own
+    # production image through.
+    supervised_runtime: dict[str, str] | None = None
 
 
 def _load_stacks(entry: dict) -> tuple[ProviderStack, ...] | None:
@@ -147,6 +152,19 @@ def _load_stacks(entry: dict) -> tuple[ProviderStack, ...] | None:
                 f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: {stack.project!r} is not a valid Compose project name."
             )
     return stacks
+
+
+def _load_supervised_runtime(entry: dict) -> dict[str, str] | None:
+    declared = entry.get("supervised_runtime")
+    if not declared:
+        return None
+    missing = [key for key in ("dockerfile", "base_build_arg") if not declared.get(key)]
+    if missing:
+        raise SystemExit(
+            f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: provider {entry.get('name')!r} supervised_runtime is missing "
+            f"{', '.join(missing)}. Required: dockerfile (path in the provider's repo) and base_build_arg."
+        )
+    return {"dockerfile": declared["dockerfile"], "base_build_arg": declared["base_build_arg"]}
 
 
 def _load_provider_registry() -> dict[str, ProviderConfig]:
@@ -174,6 +192,7 @@ def _load_provider_registry() -> dict[str, ProviderConfig]:
                 rebuild_command=entry.get("rebuild_command"),
                 aliases=entry.get("aliases"),
                 volume_migrations=entry.get("volume_migrations"),
+                supervised_runtime=_load_supervised_runtime(entry),
             )
         except KeyError as exc:
             raise SystemExit(
@@ -702,6 +721,11 @@ def _configure_run(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep", action="store_true", help="Keep each failed/successful scenario project for investigation")
     parser.add_argument("--skip-build", action="store_true", help="Use the existing Family Librarian image without rebuilding it")
     parser.add_argument(
+        "--supervised-ref", default=None, metavar="REF",
+        help="Provider branch to build the supervised-provider test runtime from, for this run only "
+             "(default: the branch in the provider's registry entry)",
+    )
+    parser.add_argument(
         "--yes", "-y", action="store_true", help="Skip the run-plan confirmation prompt (for CI/automation)"
     )
 
@@ -724,6 +748,8 @@ def _validate_up_options(args: argparse.Namespace) -> None:
 def _validate_run_options(args: argparse.Namespace) -> None:
     if args.target and args.skip_build:
         raise SystemExit("A source target and --skip-build are mutually exclusive.")
+    if args.supervised_ref and args.skip_build:
+        raise SystemExit("--supervised-ref needs the provider checkout refreshed; drop --skip-build.")
 
 
 def _repo_url() -> str:
@@ -4437,6 +4463,107 @@ def _profiles_for(suite: Suite) -> tuple[str, ...]:
     return ()
 
 
+def _require_supervised_provider_image(values: dict[str, str], suites: Sequence[Suite]) -> None:
+    """Stop before any build, shared service or case if the supervised provider's test image is not built.
+
+    Every warm-group case boots one stack carrying the union of the warm suites' profiles, so this image gates
+    candidate-triage and the artifact suites as well as supervised-provider itself. Without this check Compose
+    reported the missing image once per case: the 2026-12-03 full run lost 68 cases in five suites, only after
+    nearly an hour of earlier suites, and the run prerequisites still passed."""
+    if not any(clients.SUPERVISED_PROVIDER_PROFILE in _profiles_for(suite) for suite in suites):
+        return
+    image = values.get(clients.SUPERVISED_PROVIDER_IMAGE_ENV) or clients.SUPERVISED_PROVIDER_DEFAULT_IMAGE
+    if _docker("image", "inspect", image).returncode == 0:
+        return
+    sharing = sorted(suite.name for suite in suites if suite.name in scenario_reuse.WARM_GROUPS)
+    raise SystemExit(
+        f"The supervised-provider test image {image!r} does not exist locally, and it is never pulled. Build it from "
+        f"the provider's source (docs/02-external-provider-plugins.md) and name it in "
+        f"{clients.SUPERVISED_PROVIDER_IMAGE_ENV}, or leave supervised-provider out of this selection. Every "
+        f"warm-group case boots one stack that includes it, so it is also required by: {', '.join(sharing)}."
+    )
+
+
+SUPERVISED_BASE_IMAGE = "family-librarian-lab-supervised-base"
+SUPERVISED_RUNTIME_IMAGE = "family-librarian-lab-supervised-runtime"
+
+
+def _source_commit(source_dir: Path) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(source_dir), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=False,
+    )
+    if result.returncode or not result.stdout.strip():
+        raise SystemExit(f"Cannot read the commit of {source_dir}: {result.stderr.strip() or 'no output'}")
+    return result.stdout.strip()
+
+
+def _supervised_runtime_provider() -> ProviderConfig:
+    declared = sorted(
+        (cfg for cfg in _load_provider_registry().values() if cfg.supervised_runtime), key=lambda cfg: cfg.name)
+    if not declared:
+        raise SystemExit(
+            f"No provider in {EXTERNAL_PROVIDERS_REGISTRY_FILE} declares a supervised_runtime, so the "
+            f"supervised-provider test image cannot be built. Add `supervised_runtime: {{dockerfile: ..., "
+            f"base_build_arg: ...}}` to the provider entry (external-providers.local.yaml.example shows it), or "
+            f"build the image yourself and name it in {clients.SUPERVISED_PROVIDER_IMAGE_ENV}."
+        )
+    if len(declared) > 1:
+        raise SystemExit(
+            f"More than one provider declares a supervised_runtime ({', '.join(cfg.name for cfg in declared)}); "
+            f"the supervised-provider suite needs exactly one. Name the image to use in "
+            f"{clients.SUPERVISED_PROVIDER_IMAGE_ENV} or remove the extra declaration."
+        )
+    return declared[0]
+
+
+def _build_supervised_image(step: str, image: str, *arguments: str) -> None:
+    print(f"Building the supervised test runtime's {step}: {image}", flush=True)
+    result = _docker("build", *arguments)
+    if result.returncode:
+        tail = "\n".join((result.stderr or result.stdout or "").strip().splitlines()[-15:])
+        raise SystemExit(f"Building the supervised test runtime's {step} failed:\n{tail}")
+
+
+def _ensure_supervised_provider_image(
+    values: dict[str, str], suites: Sequence[Suite], *, ref: str | None, refresh: bool,
+) -> None:
+    """Make the supervised-provider test image exist, and name it in `values`, before any suite starts.
+
+    An image the operator names (lab.env or the environment) wins and is only verified. Otherwise the lab builds
+    it from the registered provider's own source: the provider's production image, then its test layer on top of
+    exactly that image, both tagged with the provider commit so an unchanged commit is never rebuilt. The
+    provider ref is the registry's branch unless `ref` overrides it for this run. Every failure surfaces here,
+    seconds into the run, not once per case after earlier suites have spent an hour."""
+    if not any(clients.SUPERVISED_PROVIDER_PROFILE in _profiles_for(suite) for suite in suites):
+        return
+    if values.get(clients.SUPERVISED_PROVIDER_IMAGE_ENV):
+        _require_supervised_provider_image(values, suites)
+        return
+    provider = _supervised_runtime_provider()
+    if refresh:
+        _checkout_provider_source(provider, {}, ref)
+    source_dir = lab_common.repo_dir(key=provider.name)
+    if not source_dir.is_dir():
+        raise SystemExit(f"{provider.name}: no checkout at {source_dir} yet; run without --skip-build to create it.")
+    dockerfile = source_dir / provider.supervised_runtime["dockerfile"]
+    if not dockerfile.is_file():
+        raise SystemExit(
+            f"{provider.name}: the supervised test layer {provider.supervised_runtime['dockerfile']!r} does not "
+            f"exist at {_source_commit(source_dir)}; pick a ref that has it with --supervised-ref."
+        )
+    commit = _source_commit(source_dir)
+    base, runtime = f"{SUPERVISED_BASE_IMAGE}:{commit}", f"{SUPERVISED_RUNTIME_IMAGE}:{commit}"
+    if _docker("image", "inspect", runtime).returncode:
+        _build_supervised_image("production image", base, "-t", base, str(source_dir))
+        _build_supervised_image(
+            "test layer", runtime, "-f", str(dockerfile),
+            "--build-arg", f"{provider.supervised_runtime['base_build_arg']}={base}", "-t", runtime, str(source_dir),
+        )
+    else:
+        print(f"Supervised test runtime already built for {provider.name} {commit}: {runtime}", flush=True)
+    values[clients.SUPERVISED_PROVIDER_IMAGE_ENV] = runtime
+
+
 def _check_no_conflicting_containers(values: dict[str, str]) -> None:
     """Fail fast, with a clear message naming the actual container, if a
     port every scenario in this run needs is already held by something
@@ -4637,6 +4764,8 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
             _checkout_source(args.target)
         values = {**_load_lab_env(), **_AUTOMATED_RUN_ENVIRONMENT}
         _check_no_conflicting_containers(values)
+        _ensure_supervised_provider_image(
+            values, suites, ref=args.supervised_ref, refresh=not args.skip_build)
         if not args.skip_build:
             build_project = lab_common.project_name()
             _run_or_exit(

@@ -31,7 +31,7 @@ def test_missing_group_framework_stops_before_checkout_configuration_or_containe
         monkeypatch.setattr(commands, name, lambda *_, **__: pytest.fail("dependency failure must precede setup"))
     monkeypatch.setattr(commands.lab_common, "run_lock",
                         lambda **_: pytest.fail("dependency failure must precede the run lock"))
-    args = SimpleNamespace(target=None, skip_build=False, yes=True, test_group=group, case=None, keep=False)
+    args = SimpleNamespace(target=None, skip_build=False, yes=True, test_group=group, case=None, keep=False, supervised_ref=None)
 
     with pytest.raises(SystemExit, match="git submodule update --init --recursive") as error:
         commands.handle_run(args, None)
@@ -215,7 +215,7 @@ def test_run_stops_before_main_suites_and_cleans_shared_services_when_preflight_
     monkeypatch.setattr(commands, "_write_se_lab_report_record", lambda **kwargs: reports.append(kwargs))
     monkeypatch.setattr(commands.lab_common, "is_git_checkout", lambda _: False)
     monkeypatch.setattr(commands.lab_common, "repo_dir", lambda: tmp_path)
-    args = SimpleNamespace(target=None, skip_build=True, yes=True, test_group="all", case=None, keep=False)
+    args = SimpleNamespace(target=None, skip_build=True, yes=True, test_group="all", case=None, keep=False, supervised_ref=None)
     assert commands.handle_run(args, None) == 1
     assert stopped == ["cwa", "postgres", "clamav"]
     assert commands._RUN_OWNS_SHARED_SERVICES is False
@@ -291,3 +291,227 @@ def test_all_registered_suites_have_audited_profiles_and_fixture_setup(monkeypat
                         live_progress=False, scenario_factory=factory)
     assert not result.failed
     assert set(checked) == expected_profiles.keys()
+
+
+def _supervised_selection():
+    return [Suite("candidate-triage"), replace(Suite("supervised-provider"), extra_profiles=(
+        clients.SUPERVISED_PROVIDER_PROFILE, clients.CWA_PROFILE))]
+
+
+def test_missing_supervised_runtime_image_is_named_before_any_suite_runs(monkeypatch):
+    """The 2026-12-03 full run lost five warm suites (68 cases) because every warm case boots one stack that carries
+    the supervised-provider profile, and that profile's image was never built. Compose reported it once per case."""
+    probes = []
+    monkeypatch.setattr(commands, "_docker", lambda *a: probes.append(a) or SimpleNamespace(returncode=1))
+
+    with pytest.raises(SystemExit) as error:
+        commands._require_supervised_provider_image({}, _supervised_selection())
+
+    message = str(error.value)
+    assert probes == [("image", "inspect", clients.SUPERVISED_PROVIDER_DEFAULT_IMAGE)]
+    assert clients.SUPERVISED_PROVIDER_DEFAULT_IMAGE in message
+    assert clients.SUPERVISED_PROVIDER_IMAGE_ENV in message
+    assert "candidate-triage" in message, "The message must say why unrelated warm suites need it too."
+
+
+def test_supervised_runtime_image_check_uses_the_configured_name(monkeypatch):
+    probes = []
+    monkeypatch.setattr(commands, "_docker", lambda *a: probes.append(a) or SimpleNamespace(returncode=0))
+
+    commands._require_supervised_provider_image(
+        {clients.SUPERVISED_PROVIDER_IMAGE_ENV: "provider:fixture"}, _supervised_selection())
+
+    assert probes == [("image", "inspect", "provider:fixture")]
+
+
+def test_runs_that_do_not_select_the_supervised_suite_never_need_its_image(monkeypatch):
+    monkeypatch.setattr(commands, "_docker", lambda *a: pytest.fail("no image is needed"))
+
+    commands._require_supervised_provider_image({}, [Suite("base-security"), Suite("candidate-triage")])
+
+
+def test_missing_supervised_runtime_image_stops_the_run_before_shared_services(monkeypatch):
+    monkeypatch.setattr(commands, "_describe_run_plan", lambda _: SimpleNamespace(confirm=lambda **_: True))
+    suites = _supervised_selection()
+    monkeypatch.setattr(commands, "discover_suites", lambda _: suites)
+    monkeypatch.setattr(commands, "select_suites", lambda suites, **_: suites)
+    monkeypatch.setattr(commands.lab_common, "run_lock", lambda **_: nullcontext())
+    monkeypatch.setattr(commands, "_load_lab_env", lambda: {})
+    monkeypatch.setattr(commands, "_check_no_conflicting_containers", lambda _: None)
+    monkeypatch.setattr(commands, "_load_provider_registry", lambda: {})
+    monkeypatch.setattr(commands, "_docker", lambda *a: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(commands, "_checkout_source", lambda _: None)  # lab.env is read from the checkout
+    for name in ("ensure_shared_postgres", "ensure_shared_cwa", "ensure_shared_clamav", "_run_or_exit"):
+        monkeypatch.setattr(commands, name, lambda *_, **__: pytest.fail("the image check must precede setup"))
+    args = SimpleNamespace(target=None, skip_build=False, yes=True, test_group="all", case=None, keep=False, supervised_ref=None)
+
+    with pytest.raises(SystemExit, match=clients.SUPERVISED_PROVIDER_IMAGE_ENV):
+        commands.handle_run(args, None)
+
+
+# --- The supervised test runtime is built by `lab run`, from the provider's own source ---
+
+def _runtime_provider(**changes):
+    values = dict(name="example-provider", compose_file="external-providers/example.local.yaml",
+                  internal_url="http://example-provider:9700", app_service="example-app",
+                  repo_url="git@example.test:org/example-provider.git", branch="main",
+                  supervised_runtime={"dockerfile": "tests/Dockerfile.runtime", "base_build_arg": "RUNTIME_BASE"})
+    values.update(changes)
+    return commands.ProviderConfig(**values)
+
+
+class _Docker:
+    """Records docker calls; `existing` names images that are already present."""
+
+    def __init__(self, existing=(), fail_on=None):
+        self.calls, self.existing, self.fail_on = [], set(existing), fail_on
+
+    def __call__(self, *arguments):
+        self.calls.append(arguments)
+        if arguments[:2] == ("image", "inspect"):
+            return SimpleNamespace(returncode=0 if arguments[2] in self.existing else 1, stdout="", stderr="")
+        failed = self.fail_on is not None and self.fail_on in arguments
+        return SimpleNamespace(returncode=1 if failed else 0, stdout="", stderr="step failed: boom" if failed else "")
+
+
+@pytest.fixture
+def runtime_env(monkeypatch, tmp_path):
+    checkouts = []
+    source = tmp_path / "keyed" / "example-provider"
+    (source / "tests").mkdir(parents=True)
+    (source / "tests" / "Dockerfile.runtime").write_text("FROM scratch", encoding="utf-8")
+    monkeypatch.setattr(commands, "_load_provider_registry", lambda: {"example-provider": _runtime_provider()})
+    monkeypatch.setattr(commands, "_checkout_provider_source",
+                        lambda cfg, values, branch=None: checkouts.append((cfg.name, branch)))
+    monkeypatch.setattr(commands.lab_common, "repo_dir", lambda key=None: source)
+    monkeypatch.setattr(commands, "_source_commit", lambda _: "abc123def456")
+    return SimpleNamespace(checkouts=checkouts, source=source)
+
+
+def _ensure(values, suites=None, **options):
+    options.setdefault("ref", None)
+    options.setdefault("refresh", True)
+    commands._ensure_supervised_provider_image(values, suites or _supervised_selection(), **options)
+
+
+def test_the_runtime_is_built_from_the_provider_source_and_named_for_the_stack(monkeypatch, runtime_env):
+    docker = _Docker()
+    monkeypatch.setattr(commands, "_docker", docker)
+    values = {}
+
+    _ensure(values)
+
+    base, runtime = "family-librarian-lab-supervised-base:abc123def456", "family-librarian-lab-supervised-runtime:abc123def456"
+    builds = [call for call in docker.calls if call[0] == "build"]
+    assert builds == [
+        ("build", "-t", base, str(runtime_env.source)),
+        ("build", "-f", str(runtime_env.source / "tests/Dockerfile.runtime"), "--build-arg", f"RUNTIME_BASE={base}",
+         "-t", runtime, str(runtime_env.source)),
+    ], "The production image is built first and the test layer on top of exactly that image."
+    assert values[clients.SUPERVISED_PROVIDER_IMAGE_ENV] == runtime
+    assert runtime_env.checkouts == [("example-provider", None)], "Default is the registry's own branch."
+
+
+def test_a_cached_runtime_for_the_same_provider_commit_is_not_rebuilt(monkeypatch, runtime_env):
+    runtime = "family-librarian-lab-supervised-runtime:abc123def456"
+    docker = _Docker(existing={runtime})
+    monkeypatch.setattr(commands, "_docker", docker)
+    values = {}
+
+    _ensure(values)
+
+    assert not [call for call in docker.calls if call[0] == "build"]
+    assert values[clients.SUPERVISED_PROVIDER_IMAGE_ENV] == runtime
+
+
+def test_one_run_can_point_the_provider_at_another_ref(monkeypatch, runtime_env):
+    monkeypatch.setattr(commands, "_docker", _Docker())
+
+    _ensure({}, ref="feature/example")
+
+    assert runtime_env.checkouts == [("example-provider", "feature/example")]
+
+
+def test_skip_build_does_not_refresh_the_provider_checkout(monkeypatch, runtime_env):
+    monkeypatch.setattr(commands, "_docker", _Docker())
+
+    _ensure({}, refresh=False)
+
+    assert runtime_env.checkouts == []
+
+
+def test_an_image_the_operator_names_wins_and_is_only_verified(monkeypatch, runtime_env):
+    docker = _Docker(existing={"provider:fixture"})
+    monkeypatch.setattr(commands, "_docker", docker)
+
+    _ensure({clients.SUPERVISED_PROVIDER_IMAGE_ENV: "provider:fixture"})
+
+    assert docker.calls == [("image", "inspect", "provider:fixture")]
+    assert runtime_env.checkouts == []
+
+    with pytest.raises(SystemExit, match="provider:missing"):
+        _ensure({clients.SUPERVISED_PROVIDER_IMAGE_ENV: "provider:missing"})
+
+
+@pytest.mark.parametrize("failing_step, named", [("production image", "production image"), ("test layer", "test layer")])
+def test_a_build_failure_stops_the_run_naming_the_step(monkeypatch, runtime_env, failing_step, named):
+    docker = _Docker()
+    ordinary = docker.__call__
+
+    def fail_one_build(*arguments):
+        is_layer = "-f" in arguments
+        if arguments[0] == "build" and is_layer == (failing_step == "test layer"):
+            docker.calls.append(arguments)
+            return SimpleNamespace(returncode=1, stdout="", stderr="step failed: boom")
+        return ordinary(*arguments)
+
+    monkeypatch.setattr(commands, "_docker", fail_one_build)
+
+    with pytest.raises(SystemExit) as error:
+        _ensure({})
+
+    assert "step failed: boom" in str(error.value)
+    assert named in str(error.value)
+
+
+def test_a_registry_without_a_runtime_declaration_fails_fast_with_both_remedies(monkeypatch, runtime_env):
+    monkeypatch.setattr(commands, "_load_provider_registry",
+                        lambda: {"example-provider": _runtime_provider(supervised_runtime=None)})
+    monkeypatch.setattr(commands, "_docker", lambda *_: pytest.fail("nothing may be built"))
+
+    with pytest.raises(SystemExit) as error:
+        _ensure({})
+
+    assert "supervised_runtime" in str(error.value)
+    assert clients.SUPERVISED_PROVIDER_IMAGE_ENV in str(error.value)
+
+
+def test_two_providers_declaring_a_runtime_is_ambiguous(monkeypatch, runtime_env):
+    monkeypatch.setattr(commands, "_load_provider_registry", lambda: {
+        "example-provider": _runtime_provider(), "other-provider": _runtime_provider(name="other-provider")})
+
+    with pytest.raises(SystemExit, match="example-provider, other-provider"):
+        _ensure({})
+
+
+def test_runs_without_the_supervised_suite_neither_build_nor_check_out_anything(monkeypatch, runtime_env):
+    monkeypatch.setattr(commands, "_docker", lambda *_: pytest.fail("no docker call is needed"))
+
+    _ensure({}, suites=[Suite("base-security"), Suite("candidate-triage")])
+
+    assert runtime_env.checkouts == []
+
+
+def test_the_registry_reads_a_runtime_declaration(monkeypatch):
+    registry = {"providers": [{
+        "name": "example-provider", "compose_file": "x.yaml", "internal_url": "http://x", "app_service": "x",
+        "supervised_runtime": {"dockerfile": "tests/Dockerfile.runtime", "base_build_arg": "RUNTIME_BASE"}}]}
+    monkeypatch.setattr(commands.lab_common, "load_local_registry", lambda _: registry)
+
+    provider = commands._load_provider_registry()["example-provider"]
+
+    assert provider.supervised_runtime == {"dockerfile": "tests/Dockerfile.runtime", "base_build_arg": "RUNTIME_BASE"}
+
+    registry["providers"][0]["supervised_runtime"] = {"dockerfile": "tests/Dockerfile.runtime"}
+    with pytest.raises(SystemExit, match="base_build_arg"):
+        commands._load_provider_registry()

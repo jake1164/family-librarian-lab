@@ -84,9 +84,19 @@ Rename the registry `name` (the canonical `--ep` value) and list the old spellin
 
 `./lab run --test-group supervised-provider` proves the approval workflow end to end across the product boundary: FL's supervised search, an administrator's approval, the provider's eligibility checks and downloader (both simulated), the provider's independent staging, and FL's validation and delivery to CWA. It uses the provider's own supervised **test runtime**, never its production image, and never a real source. Eligibility is whatever each case sets through the runtime's authenticated `/test/*` controls (`reset`, `control`, `state`).
 
-Before the first run, build the two images from the provider's source (its test Dockerfile documents the commands) and set, in `lab.env`:
+`./lab run` builds that test runtime itself, before any suite starts. Declare it once on the provider's registry entry (`external-providers.local.yaml`, untracked):
 
-- `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE` -- the test runtime image you built (default `supervised-provider-runtime:lab`). It is never pulled; if it does not exist locally the group fails to start.
+```yaml
+    supervised_runtime:
+      dockerfile: tests/Dockerfile.supervised-runtime   # the test layer, a path inside the provider's repo
+      base_build_arg: PROVIDER_BASE                     # build argument that takes the provider's own production image
+```
+
+The lab checks out the provider at the entry's `branch` (so `lab run main` tests main with main), builds the provider's production image, then builds the test layer on exactly that image. Both are tagged with the provider commit, so a run at an unchanged commit builds nothing. To test a provider branch other than the registry's, for one run only, pass `--supervised-ref <branch>`. `--skip-build` reuses the existing provider checkout (and still builds the image if that commit has none). A build failure, a missing `supervised_runtime`, or two providers declaring one stops the run in its first seconds and says why. This applies whenever the selection includes `supervised-provider`: a full `./lab run` always does, and because the warm suites share one stack, candidate-triage and the artifact suites need the image too.
+
+To supply an image yourself instead, build it from the provider's source and set, in `lab.env` (an image you name always wins and is only checked to exist):
+
+- `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_IMAGE` -- the test runtime image you built. It is never pulled; if it does not exist locally the run stops before any suite starts.
 - `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_API_KEY` -- optional; only if the image is started with a key other than its fixture default. It must match what the image's health check reads.
 - `FAMILY_LIBRARIAN_SUPERVISED_PROVIDER_HOST_PORT` -- optional host port for the controls (default 18093).
 
