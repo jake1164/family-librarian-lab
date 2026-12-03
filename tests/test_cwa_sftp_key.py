@@ -3,6 +3,7 @@ CWA-S-02). The key profile is the design doc's required remote default."""
 
 from __future__ import annotations
 
+import re
 import time
 from threading import Thread
 from pathlib import Path
@@ -231,18 +232,15 @@ def interrupted_sftp_upload_leaves_no_final_file_and_recovers_once(ctx, scenario
             final_names = [name for name in remaining if name.endswith(".epub") and not name.startswith(".")]
             if final_names:
                 raise AssertionError(f"Interrupted SFTP upload exposed final CWA filename(s): {final_names!r}")
-            temporary = [name for name in remaining if name.startswith(".") and name.endswith(".uploading")]
-            if temporary:
-                # SftpCwaIngestTransport has no cleanup-on-exception path
-                # today. The strict assertion above has already established
-                # that this exact product bug is an orphaned temporary file,
-                # so skip rather than permanently red a required gate.
-                ctx.skip(
-                    "CWA-S-05",
-                    "Interrupted SFTP upload left exact orphan temporary file(s) "
-                    f"{temporary!r}; SftpCwaIngestTransport does not clean failed UploadFile targets.",
-                )
-                return
+            # A killed connection cannot be cleaned up by the connection that died ("as far as the protocol
+            # permits", docs/01). The transport instead sweeps stale temporary files at its next upload once they
+            # are 15 minutes old (SftpCwaIngestTransportOrphanSweepTests), which this case cannot wait for. What it
+            # can require is that an orphan is only ever the hidden temporary name, never anything CWA would
+            # ingest; the exactly-one-book check below proves CWA never ingested it.
+            orphans = [name for name in remaining if name.startswith(".") and name.endswith(".uploading")]
+            unexpected = [name for name in orphans if not re.fullmatch(r"\.[0-9a-f]{32}\.uploading", name)]
+            if unexpected:
+                raise AssertionError(f"Interrupted SFTP upload left unexpected temporary file(s): {unexpected!r}")
 
             pending = _require_library_import(scenario.api, request_id, "Failed")
             if not isinstance(pending.get("failureReason"), str) or not pending["failureReason"].strip():

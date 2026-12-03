@@ -143,20 +143,20 @@ def eicar_cannot_cross_security_gate(ctx, scenario_factory):
             if uploaded.status != 200 or not isinstance(uploaded.body, dict):
                 raise AssertionError(f"EICAR EPUB upload returned HTTP {uploaded.status} rather than reaching evaluation.")
             asset_id = uploaded.body.get("mediaAssetId")
-            assets = scenario.api.list_assets()
-            asset = next((item for item in assets if item.get("assetId") == asset_id), None)
+            # Confirmed malware is destroyed at once and only its evidence remains (docs/01 section 11,
+            # docs/02 workflows), so the asset ends Destroyed. It leaves the active security queue; the recent
+            # listing is where its evidence stays visible.
+            if any(item.get("assetId") == asset_id for item in scenario.api.list_assets()):
+                raise AssertionError("A destroyed EICAR asset is still offered in the active security queue.")
+            asset = next((item for item in scenario.api.list_recent_assets() if item.get("assetId") == asset_id), None)
             queue = scenario.api.publishing_queue()
             if queue.get("libraryImports") or queue.get("deliveries"):
                 raise AssertionError("EICAR created a destination import or delivery record.")
             if asset is None:
-                ctx.skip(
-                    "SEC-02",
-                    "EICAR upload reached the pipeline, but the public API omits destroyed assets and their malware/audit evidence.",
-                )
-                return
+                raise AssertionError("The EICAR asset left no security evidence in the recent asset listing.")
             evaluation = _require_evaluation(asset)
-            if asset.get("storageState") != "Rejected":
-                raise AssertionError(f"EICAR asset finished in {asset.get('storageState')!r}, not Rejected.")
+            if asset.get("storageState") != "Destroyed":
+                raise AssertionError(f"EICAR asset finished in {asset.get('storageState')!r}, not Destroyed.")
             if evaluation.get("status") != "Failed":
                 raise AssertionError(f"EICAR evaluation was {evaluation.get('status')!r}, not Failed.")
             _require_scan_status(evaluation, "Detected")

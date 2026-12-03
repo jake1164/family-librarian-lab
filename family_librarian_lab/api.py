@@ -93,6 +93,13 @@ class FamilyLibrarianApi:
         _require_status(response, 200, "media assets")
         return _list_field(response.body, "assets", "media assets")
 
+    def list_recent_assets(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Every recent asset in any state. Unlike `list_assets`, this includes destroyed (malware) assets, whose
+        security evidence stays visible here after their bytes are gone."""
+        response = self._request("GET", f"/api/v1/admin/media-assets/recent?limit={limit}")
+        _require_status(response, 200, "recent media assets")
+        return _list_field(response.body, "assets", "recent media assets")
+
     def publishing_queue(self) -> dict[str, Any]:
         response = self._request("GET", "/api/v1/admin/publishing/queue")
         _require_status(response, 200, "publishing queue")

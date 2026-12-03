@@ -252,36 +252,30 @@ def host_restart_during_verification_rechecks_without_reupload(ctx, scenario_fac
 
 @SUITE.case("CWA-L-06")
 def unavailable_destination_records_safe_failure_then_recovers_once(ctx, scenario_factory):
-    # Not routed through _run(): a known, already-diagnosed product gap
-    # (see the AwaitingVerification/no-failureReason branch below) is
-    # reported as a skip, matching SEC-02's precedent in
-    # test_base_security.py, rather than a permanent ctx.fail() that would
-    # red this suite's gate on every run until Family Librarian is fixed.
+    # The destination is made unavailable by making the shared ingest directory unwritable, the first fault the
+    # design doc names for this case. Stopping CWA does not do it: with the local transport the handoff is a plain
+    # file write into a shared folder, which succeeds with CWA down and is correctly left AwaitingVerification
+    # until CWA catches up (docs/02, CwaPublishingService). Only a refused write is a failed handoff.
     try:
         with scenario_factory("CWA-L-06") as scenario:
             if scenario.cwa_client is None:
                 raise AssertionError("Scenario did not bring up a CWA destination.")
 
-            scenario.stop_service("cwa")
-            request_id, format_id = scenario.api.create_demo_ebook_request()
-            uploaded = scenario.api.upload_manual_epub(
-                request_id, format_id, clean_epub(), "cwa-l-06-the-hobbit.epub"
-            )
-            if uploaded.status != 200:
-                raise AssertionError(f"Manual import returned HTTP {uploaded.status}: {uploaded.body!r}")
+            scenario.set_cwa_ingest_writable(False)
+            try:
+                request_id, format_id = scenario.api.create_demo_ebook_request()
+                uploaded = scenario.api.upload_manual_epub(
+                    request_id, format_id, clean_epub(), "cwa-l-06-the-hobbit.epub"
+                )
+                if uploaded.status != 200:
+                    raise AssertionError(f"Manual import returned HTTP {uploaded.status}: {uploaded.body!r}")
 
-            pending = _find_library_import(scenario.api.publishing_queue(), request_id)
+                pending = _find_library_import(scenario.api.publishing_queue(), request_id)
+            finally:
+                scenario.set_cwa_ingest_writable(True)
             if not isinstance(pending, dict):
                 raise AssertionError("No LibraryImport was recorded for the request.")
             if pending.get("status") != "Failed":
-                if pending.get("status") == "AwaitingVerification" and not pending.get("failureReason"):
-                    ctx.skip(
-                        "CWA-L-06",
-                        "CWA unavailable at handoff time is recorded as AwaitingVerification with no "
-                        "failureReason, not the required safe Failed record -- a real gap in Family "
-                        "Librarian's local-transport handoff, not a lab-test defect.",
-                    )
-                    return
                 raise AssertionError(
                     f"Unavailable CWA destination produced an unexpected LibraryImport state: {pending!r}"
                 )
@@ -291,7 +285,6 @@ def unavailable_destination_records_safe_failure_then_recovers_once(ctx, scenari
                 raise AssertionError("Unavailable CWA destination did not record a safe failure reason.")
             _assert_request_is_not_available(scenario.api, request_id)
 
-            scenario.start_service("cwa")
             scenario.api.recheck_library_import(_required_import_id(pending))
             available = _poll_library_import(scenario.api, request_id, timeout_seconds=90)
             if available is None:

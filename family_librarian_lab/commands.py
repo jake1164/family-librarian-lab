@@ -2881,6 +2881,17 @@ done
         if result.returncode:
             raise AssertionError(f"CWA ingest seed failed: {_redact(result.stderr, self._values).strip()}")
 
+    def set_cwa_ingest_writable(self, writable: bool) -> None:
+        """Make CWA's shared ingest directory refuse (or accept again) writes from Family Librarian.
+
+        Done as root inside CWA on the shared mount, because the lab user cannot chown or chmod a directory owned
+        by the uid FL writes as. This is the "unwritable ingest directory" fault the design doc names for
+        destination-unavailable cases; stopping CWA does not make a shared-folder write fail."""
+        command, environment = self._cwa_exec("sh", "-c", f"chmod {'775' if writable else '555'} /cwa-book-ingest")
+        result = subprocess.run(command, env=environment, text=True, capture_output=True, check=False)
+        if result.returncode:
+            raise AssertionError(f"Could not change the CWA ingest permissions: {_redact(result.stderr, self._values).strip()}")
+
     def cwa_ingest_filenames(self) -> list[str]:
         """Read only the CWA-facing shared ingest mount for fault diagnostics.
         Catalog visibility remains the success assertion for every CWA test."""
