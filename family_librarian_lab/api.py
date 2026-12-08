@@ -101,9 +101,42 @@ class FamilyLibrarianApi:
         return _list_field(response.body, "assets", "recent media assets")
 
     def publishing_queue(self) -> dict[str, Any]:
+        """Every publishing record, finished or not, newest first.
+
+        The host's /queue lists only unresolved work and pages finished records under /history. Cases need both,
+        including the ones asserting that nothing was recorded at all. A host that predates /history returns
+        everything from /queue.
+        """
         response = self._request("GET", "/api/v1/admin/publishing/queue")
         _require_status(response, 200, "publishing queue")
-        return _object(response.body, "publishing queue")
+        records = {
+            name: {row["id"]: row for row in _list_field(response.body, name, "publishing queue")}
+            for name in ("libraryImports", "deliveries", "deliveryAttempts")
+        }
+
+        # Read history second, so work that finishes between the two reads is seen with its final status.
+        page = 1
+        while True:
+            response = self._request("GET", f"/api/v1/admin/publishing/history?page={page}&pageSize=100")
+            _require_status(response, 200, "publishing history")
+            history = _object(response.body, "publishing history")
+            # Such a host answers an unknown path with the web app's HTML page, not a 404.
+            if page == 1 and "non_json_bytes" in history:
+                break
+            items = _list_field(history, "items", "publishing history")
+            for item in items:
+                for name, row in (("libraryImports", item.get("libraryImport")),
+                                  ("deliveries", item.get("delivery")),
+                                  ("deliveryAttempts", item.get("deliveryAttempt")),
+                                  *(("deliveryAttempts", attempt) for attempt in item.get("attempts") or [])):
+                    if row is not None:
+                        records[name][row["id"]] = row
+            if not items or page * history["pageSize"] >= history["totalCount"]:
+                break
+            page += 1
+
+        return {name: sorted(rows.values(), key=lambda row: row.get("createdAtUtc") or "", reverse=True)
+                for name, rows in records.items()}
 
     def recheck_delivery(self, delivery_id: str) -> None:
         """Audiobookshelf deliveries have no background verification hosted
