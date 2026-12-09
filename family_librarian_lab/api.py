@@ -973,24 +973,53 @@ class FamilyLibrarianApi:
         _require_status(enabled, 200, "CWA enable")
         return _object(enabled.body, "CWA settings")
 
+    def kindle_targets(self) -> list[dict[str, Any]]:
+        """The signed-in user's saved Kindles. Builds with one Kindle per user answer an object or 404;
+        builds with several answer an array."""
+        response = self._request("GET", "/api/v1/me/delivery/kindle/")
+        if response.status == 404:
+            return []
+        _require_status(response, 200, "kindle delivery targets")
+        if isinstance(response.body, list):
+            return [_object(item, "kindle delivery target") for item in response.body]
+        return [_object(response.body, "kindle delivery target")]
+
     def set_kindle_address(self, address: str, *, send_by_default: bool = True) -> dict[str, Any]:
         """Self-service (`/api/v1/me/delivery/kindle/`) -- call on a reader's
         own authenticated FamilyLibrarianApi instance (e.g. the one
         create_reader()/ensure_reader() returns), never on the admin's.
-        Idempotent: SetMyKindleAddressAsync treats a null expectedVersion as
-        "this must be a first-time create" and answers Conflict if a target
-        already exists (confirmed against real code) -- reused across manual
-        `up`/`down` cycles, not just a fresh database, so this reads any
-        existing target's current version first and echoes it back rather
-        than assuming expectedVersion: None always means create."""
-        existing = self._request("GET", "/api/v1/me/delivery/kindle/")
-        expected_version = _object(existing.body, "kindle delivery target").get("version") \
-            if existing.status == 200 else None
-        response = self._request(
-            "PUT",
-            "/api/v1/me/delivery/kindle/",
-            json_body={"address": address, "expectedVersion": expected_version, "sendByDefault": send_by_default},
-        )
+
+        Leaves the user with exactly this one address, including across manual
+        `up`/`down` cycles. That matters where several Kindles are supported: an
+        extra default left over from lab.env would be mailed by a case that
+        believes it is only sending to the lab catcher."""
+        listing = self._request("GET", "/api/v1/me/delivery/kindle/")
+        if not isinstance(listing.body, list):
+            # One Kindle per user: PUT creates it, or replaces it given its current version.
+            expected_version = _object(listing.body, "kindle delivery target").get("version")                 if listing.status == 200 else None
+            return self._kindle_change("PUT", "", {
+                "address": address, "expectedVersion": expected_version, "sendByDefault": send_by_default})
+
+        _require_status(listing, 200, "kindle delivery targets")
+        if not listing.body:
+            return self._kindle_change("POST", "", {"name": None, "address": address, "sendByDefault": send_by_default})
+
+        targets = [_object(item, "kindle delivery target") for item in listing.body]
+        kept = next((item for item in targets if item.get("address") == address), targets[0])
+        for extra in targets:
+            if extra["id"] != kept["id"]:
+                removed = self._request(
+                    "DELETE", f"/api/v1/me/delivery/kindle/{extra['id']}?expectedVersion={extra['version']}")
+                _require_status(removed, 204, "kindle delivery target removal")
+        updated = self._kindle_change("PUT", f"{kept['id']}", {
+            "name": kept.get("name"), "address": address, "expectedVersion": kept["version"]})
+        if updated.get("sendByDefault") == send_by_default:
+            return updated
+        return self._kindle_change("PUT", f"{kept['id']}/default", {
+            "sendByDefault": send_by_default, "expectedVersion": updated["version"]})
+
+    def _kindle_change(self, method: str, suffix: str, body: dict[str, Any]) -> dict[str, Any]:
+        response = self._request(method, f"/api/v1/me/delivery/kindle/{suffix}", json_body=body)
         _require_status(response, 200, "kindle delivery target")
         return _object(response.body, "kindle delivery target")
 

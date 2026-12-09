@@ -683,14 +683,13 @@ def ereader_delivery_configuration_is_auto_wired_and_login_succeeds(ctx, scenari
             if not settings.get("hasEreaderServiceAccountPassword"):
                 raise AssertionError(f"Ereader service account password was not auto-wired: {settings!r}")
 
-            reader1_target = scenario.cwa_reader1._request("GET", "/api/v1/me/delivery/kindle/")  # noqa: SLF001
-            if reader1_target.status != 200:
-                raise AssertionError(f"Expected reader1's seeded Kindle target to exist: {reader1_target!r}")
-            reader2_target = scenario.cwa_reader2._request("GET", "/api/v1/me/delivery/kindle/")  # noqa: SLF001
-            if reader2_target.status != 200 or (
-                reader2_target.body.get("address") == reader1_target.body.get("address")
-            ):
-                raise AssertionError(f"Expected reader2 to have its own distinct Kindle target: {reader2_target!r}")
+            reader1_targets = scenario.cwa_reader1.kindle_targets()
+            if not reader1_targets:
+                raise AssertionError("Expected reader1's seeded Kindle target to exist.")
+            reader2_targets = scenario.cwa_reader2.kindle_targets()
+            reader1_addresses = {target.get("address") for target in reader1_targets}
+            if not reader2_targets or reader2_targets[0].get("address") in reader1_addresses:
+                raise AssertionError(f"Expected reader2 to have its own distinct Kindle target: {reader2_targets!r}")
 
             # The same real login CwaEreaderSessionClient.SendSelectedAsync
             # performs before an actual send -- proves the service account
@@ -704,8 +703,8 @@ def ereader_delivery_configuration_is_auto_wired_and_login_succeeds(ctx, scenari
                 raise AssertionError(f"Expected the e-reader service account login test to succeed: {login_test!r}")
 
             return {
-                "reader1_kindle_address": reader1_target.body.get("address"),
-                "reader2_kindle_address": reader2_target.body.get("address"),
+                "reader1_kindle_address": reader1_targets[0].get("address"),
+                "reader2_kindle_address": reader2_targets[0].get("address"),
                 "login_test_message": login_test.body.get("message"),
             }
 
