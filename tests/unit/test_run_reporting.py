@@ -3,67 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from agent.suites import Suite
 from family_librarian_lab import commands
-
-_RUN = "20261127T210512843705Z-suites-all"
-
-
-def _write_run(root, *failed: str, finished: str | None) -> None:
-    run = root / _RUN
-    run.mkdir()
-    summary = {"suites": [{"suite": "artifact-release", "result": "results-artifact-release.json"}]}
-    if finished:
-        summary["completed_at_utc"] = finished
-    (run / "results-suite-run.json").write_text(json.dumps(summary))
-    (run / "results-artifact-release.json").write_text(json.dumps(
-        {"results": [{"name": name, "status": "fail", "message": "broke"} for name in failed]}))
-    if not finished:
-        written = datetime(2026, 11, 27, 22, 23, 47, tzinfo=UTC).timestamp()
-        os.utime(run / "results-suite-run.json", (written, written))
-
-
-def _case_folder(root, stamp: str, case: str):
-    folder = root / f"{stamp}Z-family-librarian-lab-{case}-{stamp.replace('T', '')}000000"
-    folder.mkdir()
-    return folder
-
-
-@pytest.mark.parametrize("finished", ["20261127T222347000000Z", None], ids=["recorded end", "older run"])
-def test_only_log_folders_this_run_created_are_linked(monkeypatch, tmp_path, capsys, finished) -> None:
-    _write_run(tmp_path, "AR-03", "AR-04", finished=finished)
-    _case_folder(tmp_path, "20261127T163900", "ar-04")  # an earlier run
-    mine = _case_folder(tmp_path, "20261127T221747", "ar-03")
-    _case_folder(tmp_path, "20261127T230000", "ar-03")  # a later run
-    _case_folder(tmp_path, "20261127T230100", "ar-04")
-    monkeypatch.setattr(commands, "RESULTS_ROOT", tmp_path)
-
-    commands.handle_report_failed(SimpleNamespace(from_run=_RUN, include_skipped=False), None)
-
-    output = capsys.readouterr().out
-    ar_03, ar_04 = output.split("[artifact-release] FAIL AR-04")
-    assert f"logs: {mine}" in ar_03
-    assert "this run saved none for this case" in ar_04
-    assert "20261127T163900" not in output and "20261127T23" not in output
-
-
-def test_a_case_id_does_not_match_a_longer_one_and_the_newest_folder_wins(monkeypatch, tmp_path) -> None:
-    monkeypatch.setattr(commands, "RESULTS_ROOT", tmp_path)
-    _case_folder(tmp_path, "20261127T221000", "cwa-s-02")
-    newest = _case_folder(tmp_path, "20261127T221500", "cwa-s-02-key")
-    _case_folder(tmp_path, "20261127T222000", "cwa-s-020")
-
-    found = commands._find_case_artifact_dir("CWA-S-02", "20261127T210512", "20261127T222347")
-
-    assert found == newest
-
 
 @pytest.mark.parametrize("replacements", [0, 2])
 def test_the_run_summary_names_both_commits_and_any_replaced_cwa(monkeypatch, tmp_path, capsys, replacements) -> None:
@@ -112,3 +58,26 @@ def test_the_run_summary_names_both_commits_and_any_replaced_cwa(monkeypatch, tm
     assert summary["completed_at_utc"][:15] >= run_directory.name[:15]
     assert ("Shared CWA replaced" in output) is bool(replacements)
     assert "earlier-shared-cwa-diagnostics" not in output
+
+
+def test_failed_report_is_owned_by_the_shared_framework():
+    from agent import registry
+    from agent.commands import report
+
+    assert registry._COMMANDS["report failed"].handler is report.handle_report_failed
+
+
+def test_run_uses_the_shared_summary_writer(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(commands.lab_common, "repo_dir", lambda: tmp_path)
+    monkeypatch.setattr(commands.lab_common, "runtime_run_summary_path", lambda _: tmp_path / "summary.json")
+    monkeypatch.setattr(commands.lab_common, "is_git_checkout", lambda _: True)
+    monkeypatch.setattr(commands.lab_common, "repo_current_branch", lambda: "main")
+    monkeypatch.setattr(commands.lab_common, "repo_head_commit", lambda **_: "product1")
+    monkeypatch.setattr(commands, "write_suite_run_summary", lambda *args, **kwargs: seen.append((args, kwargs)))
+    commands._write_se_lab_report_record(selector="all", all_results=[], failed=True,
+        started_at="started", completed_at="finished", run_directory=tmp_path)
+    assert len(seen) == 1
+    assert seen[0][1]["results_dir"] == tmp_path
+    assert seen[0][1]["failed"] is True
+    assert seen[0][1]["metadata"]["product_commit"] == "product1"

@@ -1,5 +1,4 @@
 """Base-profile lifecycle commands for the Family Librarian lab.
-
 This module intentionally uses only se-lab's documented command-registration
 extension point.  Compose topology, readiness semantics, and artifact content
 are product-lab responsibilities.
@@ -14,6 +13,7 @@ import json
 import os
 import re
 import select
+import shutil
 import subprocess
 import sys
 import time
@@ -21,11 +21,14 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Sequence
-from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-from agent import common as lab_common, registry
+from agent import common as lab_common, registry, compose as lab_compose, diagnostics, http as lab_http, volumes as lab_volumes
+from agent.fixtures import tls as tls_fixture
+from agent.container import get_docker_gateway
+from agent import polling
 from agent.planning import RunPlan, RunReport
+from agent.reporting.suites import write_suite_run_summary
 from agent.simulators import matrix as matrix_fixture
 from agent.suites import CaseFunc, Suite, SuiteRunResult, SuitesRunSummary, discover_suites, run_suites, select_suites
 
@@ -84,12 +87,7 @@ _SECRET_NAMES = (
 EXTERNAL_PROVIDERS_REGISTRY_FILE = "external-providers.local.yaml"
 
 
-@dataclass(slots=True, frozen=True)
-class ProviderStack:
-    """A Compose project of its own that a provider is deployed as, outside the lab project."""
-
-    project: str
-    compose_file: str
+ProviderStack = lab_compose.Stack
 
 
 @dataclass(slots=True, frozen=True)
@@ -243,15 +241,7 @@ def _parse_ep_spec(spec: str) -> tuple[str, str | None]:
 
 
 def _git_prepare_keyed_branch(branch: str, key: str) -> None:
-    """Keyed twin of se-lab's git_prepare_branch(), which only ever targets
-    Family Librarian's own (unkeyed) checkout."""
-    target = lab_common.repo_dir(key=key)
-    lab_common.run(["git", "fetch", "--prune", "origin"], cwd=target)
-    lab_common.git_assert_remote_branch(branch, key)
-    lab_common.run(["git", "reset", "--hard"], cwd=target)
-    lab_common.run(["git", "clean", "-ffdx"], cwd=target)
-    lab_common.run(["git", "checkout", "-B", branch, f"origin/{branch}"], cwd=target)
-    lab_common.run(["git", "reset", "--hard", f"origin/{branch}"], cwd=target)
+    lab_common.git_prepare_branch(branch, key=key)
 
 
 def _provider_compose_files(providers: Sequence[ProviderConfig]) -> list[Path]:
@@ -272,17 +262,10 @@ def _provider_compose_files(providers: Sequence[ProviderConfig]) -> list[Path]:
 
 
 def _provider_stacks(providers: Sequence[ProviderConfig]) -> list[ProviderStack]:
-    """Every stack the given providers need, each project once, in the order listed."""
-    stacks: dict[str, ProviderStack] = {}
-    for provider in providers:
-        for stack in provider.stacks or ():
-            known = stacks.setdefault(stack.project, stack)
-            if known != stack:
-                raise SystemExit(
-                    f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: project {stack.project!r} is given two different files "
-                    f"({known.compose_file} and {stack.compose_file})."
-                )
-    return list(stacks.values())
+    try:
+        return lab_compose.ordered_stacks([provider.stacks or () for provider in providers])
+    except ValueError as error:
+        raise SystemExit(f"{EXTERNAL_PROVIDERS_REGISTRY_FILE}: {error}") from error
 
 
 def _app_project(provider: ProviderConfig, lab_project: str) -> str:
@@ -320,60 +303,34 @@ def _run_stack_or_exit(values: dict[str, str], stack: ProviderStack, *arguments:
 
 
 def _stack_container_ids(stack: ProviderStack) -> frozenset[str]:
-    """Asked of Docker by project label, so it needs neither the stack's file nor its variables."""
-    result = _docker("ps", "--all", "--quiet", "--filter", f"label=com.docker.compose.project={stack.project}")
-    if result.returncode:
-        raise SystemExit(f"Could not list containers of stack {stack.project!r}: {result.stderr.strip()}")
-    return frozenset(result.stdout.split())
+    try:
+        return lab_compose.container_ids(stack.project, include_stopped=True, docker=_docker)
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from error
 
 
 def _up_stacks(
     values: dict[str, str], providers: Sequence[ProviderConfig], registry_providers: Sequence[ProviderConfig] = (),
 ) -> None:
-    """Bring the providers' stacks up in order.
-
-    A container that joins another container's network is tied to the one that existed when it started, and
-    Compose does not notice across projects. So once a provider's first stack changes, the stacks that
-    provider lists after it are recreated, and so are the running stacks of any other configured provider
-    built on the same first stack."""
-    changed: set[str] = set()
-    selected = _provider_stacks(providers)
-    for stack in selected:
-        base_changed = any(
-            provider.stacks[0].project in changed
-            for provider in providers
-            if provider.stacks and stack in provider.stacks[1:]
-        )
-        before = _stack_container_ids(stack)
-        flags = ("--force-recreate",) if base_changed and before else ()
-        print(f"Bringing up stack {stack.project}...", flush=True)
-        _run_stack_or_exit(values, stack, "up", "--detach", "--build", "--wait", *flags)
-        if _stack_container_ids(stack) != before:
-            changed.add(stack.project)
-
-    others = [other for other in registry_providers if other.stacks and other.stacks[0].project in changed]
-    stranded = [
-        stack for stack in _provider_stacks(others)
-        if stack not in selected and _stack_container_ids(stack)
-    ]
-    if stranded:
-        _set_provider_source_env(values, others)
-    for stack in stranded:
-        print(f"Recreating stack {stack.project}: what it joins was replaced.", flush=True)
-        _run_stack_or_exit(values, stack, "up", "--detach", "--force-recreate", "--wait")
+    lab_compose.up_stacks(
+        [provider.stacks or () for provider in providers],
+        known_chains=[provider.stacks or () for provider in registry_providers],
+        container_ids=_stack_container_ids,
+        run_stack=lambda stack, *args: _run_stack_or_exit(values, stack, *args),
+        prepare_dependents=lambda chains: _set_provider_source_env(values,
+            [provider for provider in registry_providers if provider.stacks in chains]),
+    )
 
 
 def _down_stacks(values: dict[str, str], *, volumes: bool = False) -> list[str]:
-    """Stop every configured stack that has containers, dependents first. Returns the project names."""
     providers = list(_load_provider_registry().values())
-    stopped: list[str] = []
-    for stack in reversed(_provider_stacks(providers)):
-        if not _stack_container_ids(stack):
-            continue
+
+    def stop(stack: ProviderStack, *arguments: str) -> None:
         _set_provider_source_env(values, providers)
-        _run_stack_or_exit(values, stack, "down", "--remove-orphans", *(("--volumes",) if volumes else ()))
-        stopped.append(stack.project)
-    return stopped
+        _run_stack_or_exit(values, stack, *arguments)
+
+    return lab_compose.down_stacks([provider.stacks or () for provider in providers],
+        container_ids=_stack_container_ids, run_stack=stop, volumes=volumes)
 
 
 def _stack_status(values: dict[str, str], stack: ProviderStack) -> tuple[dict[str, object], list[str]]:
@@ -427,85 +384,33 @@ def _checkout_provider_source(cfg: ProviderConfig, values: dict[str, str], branc
 _VOLUME_HELPER_IMAGE = "alpine:3"
 
 
-def _docker(*arguments: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["docker", *arguments], capture_output=True, text=True, check=False)
+_docker = lab_compose.docker
 
 
-def _volume_exists(name: str) -> bool:
-    return _docker("volume", "inspect", name).returncode == 0
 
 
-def _volume_listing(volume: str) -> str:
-    """Content hashes plus type/mode/owner for every entry of a volume, sorted by path."""
-    script = (
-        "cd /v && find . -type f -exec sha256sum {} + | sort -k2; "
-        "find . -exec stat -c '%F %a %u:%g %n' {} + | sort -k4"
-    )
-    result = _docker("run", "--rm", "-v", f"{volume}:/v:ro", _VOLUME_HELPER_IMAGE, "sh", "-ec", script)
-    if result.returncode:
-        raise SystemExit(f"Could not list volume {volume!r}: {result.stderr.strip()}")
-    return result.stdout
 
 
-def _volume_is_empty(volume: str) -> bool:
-    result = _docker("run", "--rm", "-v", f"{volume}:/v:ro", _VOLUME_HELPER_IMAGE, "sh", "-ec", "ls -A /v")
-    if result.returncode:
-        raise SystemExit(f"Could not inspect volume {volume!r}: {result.stderr.strip()}")
-    return not result.stdout.strip()
 
 
-def _volume_has_marker(volume: str, marker: str) -> bool:
-    return _docker("run", "--rm", "-v", f"{volume}:/v:ro", _VOLUME_HELPER_IMAGE, "test", "-f", f"/v/{marker}").returncode == 0
+
+
+
+
 
 
 def _migrate_provider_volumes(provider: ProviderConfig, project_name: str) -> None:
-    """Copy each renamed volume's content to its new name before Compose binds the new one.
-
-    Runs on every `up --ep` and is a no-op once done. The old volume is never modified or removed: it stays
-    as the rollback copy. Refuses to proceed (and changes nothing) if the new volume holds data the lab did not
-    migrate (no marker), or if a container other than the provider app uses the old volume."""
     for migration in provider.volume_migrations or ():
-        old, new = f"{project_name}_{migration['from']}", f"{project_name}_{migration['to']}"
-        marker = f".lab-migrated-from-{migration['from']}"
-        if not _volume_exists(old):
-            continue
-        if _volume_exists(new):
-            if _volume_has_marker(new, marker):
-                continue
-            if not _volume_is_empty(new):
-                raise SystemExit(
-                    f"Volume {new!r} holds data but was not migrated from {old!r} by the lab (no {marker}); "
-                    "refusing to overwrite it. Resolve by hand (the old volume is untouched)."
-                )
-        else:
-            created = _docker(
-                "volume", "create",
-                "--label", f"com.docker.compose.project={project_name}",
-                "--label", f"com.docker.compose.volume={migration['to']}",
-                new,
+        try:
+            lab_volumes.migrate_copy(
+                f"{project_name}_{migration['from']}", f"{project_name}_{migration['to']}",
+                marker=f".lab-migrated-from-{migration['from']}", allowed_service=provider.app_service,
+                image=_VOLUME_HELPER_IMAGE, docker=_docker, labels={
+                    "com.docker.compose.project": project_name, "com.docker.compose.volume": migration["to"],
+                },
             )
-            if created.returncode:
-                raise SystemExit(f"Could not create volume {new!r}: {created.stderr.strip()}")
-        stop = _docker("ps", "-q", "--filter", f"volume={old}")
-        users = stop.stdout.split()
-        if users:
-            app = _docker("ps", "-q", "--filter", f"volume={old}", "--filter", f"label=com.docker.compose.service={provider.app_service}")
-            if set(users) - set(app.stdout.split()):
-                raise SystemExit(f"Containers other than {provider.app_service!r} still use volume {old!r}; stop them first.")
-            print(f"Stopping {provider.app_service} to migrate volume {old} -> {new}...", flush=True)
-            if _docker("stop", *users).returncode:
-                raise SystemExit(f"Could not stop {provider.app_service!r}.")
-        print(f"Copying volume {old} -> {new} (old volume is kept)...", flush=True)
-        copied = _docker("run", "--rm", "-v", f"{old}:/from:ro", "-v", f"{new}:/to", _VOLUME_HELPER_IMAGE,
-                         "sh", "-ec", "cp -a /from/. /to/")
-        if copied.returncode:
-            raise SystemExit(f"Copying {old!r} to {new!r} failed: {copied.stderr.strip()}")
-        if _volume_listing(old) != _volume_listing(new):
-            raise SystemExit(f"Verification failed: {new!r} does not match {old!r}. Old volume untouched; do not proceed.")
-        # Written only after verification: the new volume diverges from the old as soon as the app writes to it, so
-        # the marker, not a comparison, is what says "already migrated" on later runs.
-        _docker("run", "--rm", "-v", f"{new}:/to", _VOLUME_HELPER_IMAGE, "touch", f"/to/{marker}")
-        print(f"Volume {new} verified identical to {old}.", flush=True)
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from error
 
 
 #: The OCI label a provider image is expected to carry: the commit it was built from.
@@ -513,48 +418,10 @@ IMAGE_REVISION_LABEL = "org.opencontainers.image.revision"
 
 
 def _provider_build_stamp(cfg: ProviderConfig, source_dir: Path) -> dict[str, str]:
-    """Env values an overlay can pass as build args so the image states its own commit.
-
-    Derived from the registry's ``source_dir_env``: ``X_SOURCE_DIR`` yields
-    ``X_BUILD_REVISION`` and ``X_BUILD_DATE``. An overlay opts in by mapping them to its Dockerfile's
-    build args; one that does not simply ignores them. The date is the commit's own, not the wall clock,
-    so an unchanged checkout yields an unchanged build and keeps its layer cache."""
-    if not cfg.source_dir_env or not cfg.source_dir_env.endswith("_SOURCE_DIR"):
-        return {}
-    revision = lab_common.git_commit(source_dir)
-    if not revision:
-        return {}
-    prefix = cfg.source_dir_env.removesuffix("_SOURCE_DIR")
-    stamp = {f"{prefix}_BUILD_REVISION": revision}
-    date = lab_common.run_capture(
-        ["git", "show", "-s", "--format=%cI", "HEAD"], cwd=source_dir, check=False, quiet=True
-    )
-    if date.returncode == 0 and date.stdout.strip():
-        stamp[f"{prefix}_BUILD_DATE"] = date.stdout.strip()
-    return stamp
+    return lab_common.source_build_stamp(cfg.source_dir_env, source_dir)
 
 
-def _running_image_revision(project_name: str, service: str) -> str | None:
-    """The revision label on the image a running service was actually created from.
-
-    Asks Docker directly (by Compose project/service labels) rather than Compose, because a provider's
-    service is defined in an overlay file this call does not have. ``None`` means the service is not
-    running; an empty string means it is running from an image that carries no revision label."""
-    container = subprocess.run(
-        [
-            "docker", "ps", "-q",
-            "--filter", f"label=com.docker.compose.project={project_name}",
-            "--filter", f"label=com.docker.compose.service={service}",
-        ],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    ).stdout.split()
-    if not container:
-        return None
-    inspected = subprocess.run(
-        ["docker", "inspect", "--format", f'{{{{index .Config.Labels "{IMAGE_REVISION_LABEL}"}}}}', container[0]],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-    )
-    return inspected.stdout.strip() if inspected.returncode == 0 else ""
+_running_image_revision = lab_compose.running_image_revision
 
 
 def _build_revision_lines(project_name: str, providers: Sequence[ProviderConfig]) -> list[str]:
@@ -778,23 +645,7 @@ def _checkout_source(target: str | None) -> Path:
 
 
 def _load_lab_env() -> dict[str, str]:
-    if not LAB_ENV_FILE.is_file():
-        raise SystemExit(f"Missing {LAB_ENV_FILE}. Copy lab.env.example to lab.env and set its required values.")
-
-    values: dict[str, str] = {}
-    for line in LAB_ENV_FILE.read_text(encoding="utf-8").splitlines():
-        text = line.strip()
-        if not text or text.startswith("#"):
-            continue
-        key, separator, value = text.partition("=")
-        if not separator or not key:
-            raise SystemExit(f"Invalid lab.env line: {line!r}")
-        # Shell environment wins over lab.env, matching agent.common.resolve_setting()'s
-        # env > file > default precedence used everywhere else in se-lab -- a
-        # CI/non-interactive host that sets FAMILY_LIBRARIAN_* only via the process
-        # environment must not have that silently overridden by a stale lab.env line
-        # once _compose() merges this dict on top of os.environ.
-        values[key] = os.environ.get(key, value)
+    values = lab_common.load_env_file(LAB_ENV_FILE, required=True, strict=True, environment=True)
     # Always the lab-managed checkout, not a manually-set external path -- see
     # _checkout_source(). Overrides any stale FAMILY_LIBRARIAN_SOURCE_DIR line
     # left in lab.env.
@@ -835,72 +686,21 @@ def _load_lab_env() -> dict[str, str]:
 
 def _project_name(values: dict[str, str], requested: str | None, *, unique: bool) -> str:
     candidate = requested or values.get("FAMILY_LIBRARIAN_PROJECT_NAME")
-    if not candidate and unique:
-        candidate = "family-librarian-lab-" + datetime.now(UTC).strftime("%Y%m%d%H%M%S")
     if not candidate:
-        candidate = lab_common.project_name()
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", candidate):
-        raise SystemExit("Compose project names may contain lowercase letters, digits, hyphens, and underscores only.")
-    return candidate
+        candidate = lab_common.unique_project_name("family-librarian-lab") if unique else lab_common.project_name()
+    try:
+        return lab_compose.validate_project_name(candidate)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
 
 
 def _compose(
-    values: dict[str, str],
-    project_name: str,
-    *arguments: str,
-    profiles: Sequence[str] = (PROFILE,),
-    extra_compose_files: Sequence[Path] = (),
-    base_file: Path | None = None,
-    capture: bool = False,
+    values: dict[str, str], project_name: str, *arguments: str, profiles: Sequence[str] = (PROFILE,),
+    extra_compose_files: Sequence[Path] = (), base_file: Path | None = None, capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    environment = os.environ.copy()
-    environment.update(values)
-    command = [
-        "docker",
-        "compose",
-        "--env-file",
-        str(LAB_ENV_FILE),
-        "--project-name",
-        project_name,
-        "--file",
-        str(base_file or COMPOSE_FILE),
-    ]
-    for extra_file in extra_compose_files:
-        command += ["--file", str(extra_file)]
-    for profile in profiles:
-        command += ["--profile", profile]
-    command += list(arguments)
-    if capture:
-        # encoding/errors explicit, not text=True's platform-default decode:
-        # confirmed for real on Windows (default cp1252) that a single
-        # non-cp1252 byte anywhere in a container's captured log output (a
-        # box-drawing/ANSI byte from CWA's own startup banner, here) crashes
-        # subprocess's reader thread with UnicodeDecodeError, which then
-        # surfaces as `logs.stdout` silently being None back in
-        # _capture_result -- not a decoding problem worth failing a scenario
-        # over. UTF-8 is already Linux's default text encoding, so this is a
-        # no-op there.
-        return subprocess.run(
-            command, env=environment, text=True, encoding="utf-8", errors="replace",
-            capture_output=True, check=False,
-        )
-
-    # Not asked to capture -- normally this inherits the real terminal
-    # directly (the right behavior for `up`/`build`/`status`, run
-    # interactively with no dashboard around). But every scenario `run`
-    # drives brings up a fresh Compose stack via this same function, and a
-    # dashboard is active for the whole run then: docker compose's own
-    # output can't be handed the real terminal directly while a live footer
-    # owns the bottom of the screen. This call bypasses common.run() entirely
-    # (its own project-name/profile plumbing), so it delegates to se-lab's
-    # shared dashboard-aware streaming helper explicitly -- see
-    # agent/common.py's stream_subprocess_to_dashboard(), which prints the
-    # command's combined stdout/stderr live, through the dashboard's own
-    # console, as it arrives.
-    dashboard = lab_common.active_dashboard()
-    if dashboard is not None:
-        return lab_common.stream_subprocess_to_dashboard(dashboard, command, env=environment, check=False)
-    return subprocess.run(command, env=environment, text=True, capture_output=False, check=False)
+    return lab_compose.run(*arguments, project=project_name,
+        files=[base_file or COMPOSE_FILE, *extra_compose_files], env_file=LAB_ENV_FILE,
+        values=values, profiles=profiles, capture=capture)
 
 
 @dataclass(slots=True)
@@ -1016,28 +816,11 @@ def _client_host_base(values: dict[str, str], default_port: int, env_key: str) -
 
 
 def _public_url(values: dict[str, str], default_port: int, env_key: str) -> str:
-    """The address a browser on another machine uses to reach a lab service.
-
-    Unlike _client_host_base() (always 127.0.0.1 -- correct for this script's
-    own readiness/API probes, which run on the Docker host itself), this
-    honors se-lab's LAB_EXTERNAL_HOST so a value like PublicUrl -- stored in
-    Family Librarian's own settings and later opened from a real browser
-    elsewhere on the network -- resolves for that browser too. Falls back to
-    127.0.0.1 (via external_host()'s own default) when LAB_EXTERNAL_HOST is
-    unset, matching this lab's printed connection links.
-    """
-    return f"http://{lab_common.external_host()}:{_port(values, default_port, env_key)}"
+    return lab_common.external_url(_port(values, default_port, env_key))
 
 
 def _port(values: dict[str, str], default_port: int, env_key: str) -> int:
-    port = values.get(env_key, str(default_port))
-    try:
-        numeric_port = int(port)
-    except ValueError as error:
-        raise SystemExit(f"{env_key} must be a valid TCP port.") from error
-    if not 1 <= numeric_port <= 65535:
-        raise SystemExit(f"{env_key} must be between 1 and 65535.")
-    return numeric_port
+    return lab_common.tcp_port(values, env_key, default_port)
 
 
 @dataclass(slots=True)
@@ -1569,31 +1352,15 @@ def _service_is_running(checks: dict[str, object], service_name: str) -> bool:
     return isinstance(service, dict) and service.get("state") == "running"
 
 
-def _probe(url: str) -> dict[str, object]:
-    try:
-        with urlopen(url, timeout=10) as response:  # noqa: S310 - the local URL is constructed above
-            return {"url": url, "status": response.status, "ok": response.status == 200}
-    except HTTPError as error:
-        return {"url": url, "status": error.code, "ok": False, "error": str(error)}
-    except URLError as error:
-        return {"url": url, "status": None, "ok": False, "error": str(error.reason)}
+_probe = lab_http.probe
 
 
 def _redact(text: str, values: dict[str, str]) -> str:
-    for name in _SECRET_NAMES:
-        secret = values.get(name)
-        if secret:
-            text = text.replace(secret, "[REDACTED]")
-    return text
+    return diagnostics.redact(text, values, secret_names=_SECRET_NAMES)
 
 
 def _redact_configured_secrets(text: str, values: dict[str, str]) -> str:
-    """For logs from third-party services: also hides any other configured password, token, secret or key, such
-    as a real mail relay's."""
-    for name, secret in values.items():
-        if len(secret or "") >= 6 and re.search(r"PASSWORD|TOKEN|SECRET|API_KEY|PRIVATE_KEY", name):
-            text = text.replace(secret, "[REDACTED]")
-    return _redact(text, values)
+    return diagnostics.redact(text, values, secret_names=_SECRET_NAMES, configured=True)
 
 
 def _capture_result(values: dict[str, str], project_name: str, checks: dict[str, object], outcome: str,
@@ -1603,13 +1370,9 @@ def _capture_result(values: dict[str, str], project_name: str, checks: dict[str,
     run_directory = RESULTS_ROOT / run_id
     run_directory.mkdir(parents=True, exist_ok=False)
 
-    ps = _compose(values, project_name, "ps", "--all", "--format", "json", profiles=ALL_PROFILES, capture=True)
-    config = _compose(values, project_name, "config", "--no-interpolate", profiles=ALL_PROFILES, capture=True)
-    logs = _compose(values, project_name, "logs", "--no-color", profiles=ALL_PROFILES, capture=True)
-
-    (run_directory / "compose-ps.json").write_text(_redact(ps.stdout, values), encoding="utf-8")
-    (run_directory / "compose-config.yaml").write_text(_redact(config.stdout, values), encoding="utf-8")
-    (run_directory / "compose-logs.txt").write_text(_redact(logs.stdout + logs.stderr, values), encoding="utf-8")
+    artifacts = diagnostics.capture_compose(run_directory,
+        lambda *args: _compose(values, project_name, *args, profiles=ALL_PROFILES, capture=True),
+        scrub=lambda text: _redact_configured_secrets(text, values))
 
     image = values.get("FAMILY_LIBRARIAN_IMAGE", "family-librarian-lab:dev")
     image_inspect = subprocess.run(
@@ -1626,30 +1389,14 @@ def _capture_result(values: dict[str, str], project_name: str, checks: dict[str,
         "outcome": outcome,
         "health_checks": checks,
         "images": {"family_librarian": image, "repo_digests": image_inspect.stdout.strip() or None},
-        "artifacts": {
-            "compose_ps": "compose-ps.json",
-            "compose_config": "compose-config.yaml",
-            "compose_logs": "compose-logs.txt",
-        },
+        "artifacts": artifacts,
     }
     result_path = run_directory / "results-base-readiness.json"
     result_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return result_path
 
 
-def _services_from_ps(compose_ps: str) -> dict[str, object]:
-    services: dict[str, object] = {}
-    for row in lab_common.parse_compose_ps_json(compose_ps):
-        if not isinstance(row, dict):
-            continue
-        service = row.get("Service")
-        if isinstance(service, str):
-            services[service] = {
-                "state": row.get("State"),
-                "health": row.get("Health"),
-                "exit_code": row.get("ExitCode"),
-            }
-    return services
+_services_from_ps = lab_compose.service_states
 
 
 def _compose_service_health(values: dict[str, str], project_name: str) -> tuple[dict[str, object], bool]:
@@ -1705,44 +1452,7 @@ def _readiness(values: dict[str, str], project_name: str) -> tuple[dict[str, obj
 
 
 def _status_service_lines(compose_ps: str, *, heading: str = "Lab services:") -> list[str]:
-    """Render Compose's JSON into the small service inventory `status` needs.
-
-    Compose's JSON includes command lines, labels, mounts, and image metadata.
-    They are useful to Docker, but they obscure the answer a person needs from
-    `lab status`: which services are up, whether they are healthy, and how to
-    reach them.
-    """
-    entries = [entry for entry in lab_common.parse_compose_ps_json(compose_ps) if isinstance(entry, dict)]
-    if not entries:
-        return [f"{heading} none"]
-
-    rows: list[tuple[str, str, str, str, str]] = []
-    for entry in entries:
-        ports: list[str] = []
-        for publisher in entry.get("Publishers") or []:
-            if not isinstance(publisher, dict):
-                continue
-            published = publisher.get("PublishedPort")
-            if not published:
-                continue
-            mapping = f"{published}->{publisher.get('TargetPort', '?')}/{publisher.get('Protocol', 'tcp')}"
-            if mapping not in ports:
-                ports.append(mapping)
-        rows.append(
-            (
-                str(entry.get("Service") or entry.get("Name") or "?"),
-                str(entry.get("State") or "unknown"),
-                str(entry.get("Health") or "-"),
-                str(entry.get("Status") or "-"),
-                ", ".join(ports) or "-",
-            )
-        )
-
-    headings = ("SERVICE", "STATE", "HEALTH", "STATUS", "PORTS")
-    widths = [max(len(heading), *(len(row[index]) for row in rows)) for index, heading in enumerate(headings)]
-    lines = [heading, "  " + "  ".join(column.ljust(widths[index]) for index, column in enumerate(headings))]
-    lines.extend("  " + "  ".join(value.ljust(widths[index]) for index, value in enumerate(row)) for row in rows)
-    return lines
+    return lab_compose.service_lines(lab_common.parse_compose_ps_json(compose_ps), heading=heading)
 
 
 def _provider_state(checks: dict[str, object], provider: ProviderConfig) -> str:
@@ -1797,16 +1507,17 @@ def _status_readiness_lines(checks: dict[str, object], passed: bool) -> list[str
 
 
 def _wait_for_service(
-    values: dict[str, str], project_name: str, service_name: str, *, timeout_seconds: int = 360
+    values: dict[str, str], project_name: str, service_name: str, *, timeout_seconds: int = 360,
 ) -> None:
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
+    def ready() -> bool:
         services, _ = _compose_service_health(values, project_name)
         service = services.get(service_name)
-        if isinstance(service, dict) and service.get("state") == "running" and service.get("health") in ("healthy", ""):
-            return
-        time.sleep(2)
-    raise AssertionError(f"{service_name} did not become ready within six minutes after restart.")
+        return isinstance(service, dict) and service.get("state") == "running" and service.get("health") in ("healthy", "")
+
+    try:
+        polling.wait_for(ready, timeout=timeout_seconds, what=f"{service_name} after restart")
+    except TimeoutError as error:
+        raise AssertionError(str(error)) from error
 
 
 def ensure_shared_clamav() -> dict[str, str]:
@@ -1883,18 +1594,9 @@ _DISABLED_LOCAL_DB_PROFILE = "local-db"
 
 
 def _docker_bridge_gateway() -> str:
-    """The default bridge's gateway address, reachable from any container.
-
-    The shared database is published only there, so scenario containers can
-    reach it and the LAN cannot.
-    """
-    result = subprocess.run(
-        ["docker", "network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"],
-        capture_output=True, text=True, check=False,
-    )
-    address = result.stdout.strip()
-    if result.returncode or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address):
-        raise SystemExit(f"Could not determine the Docker bridge gateway address: {result.stderr.strip()}")
+    address = get_docker_gateway("bridge")
+    if not address or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", address):
+        raise SystemExit("Could not determine the Docker bridge gateway address.")
     return address
 
 
@@ -2227,71 +1929,11 @@ def _scenario_database_name(project_name: str) -> str:
 
 
 def ensure_gutenberg_fixture_tls() -> dict[str, str]:
-    """Suite-level setup (`@SUITE.setup`, tests/test_gutenberg.py): generates
-    a self-signed CA + server certificate for the suite's fixture mirror
-    (the `gutenberg-fixture` compose service), writes the fixture archive/
-    feed it serves, and returns the `extra_env` overrides every case in the
-    suite needs to point family-librarian's real Gutenberg sync at that
-    fixture instead of the real internet.
-
-    HTTPS is not optional here: GutenbergCatalogOptions/GutenbergMirrorOptions
-    validate every configured URL as absolute HTTPS at DI startup (confirmed
-    against real code -- no bypass hook exists anywhere in DependencyInjection.cs),
-    so a plain static-file HTTP server (the original punch-list plan's
-    assumption) cannot work.
-
-    The combined CA bundle appends the lab's CA to the real
-    family-librarian-lab:dev image's own system trust store (extracted fresh
-    each call, in case the image was rebuilt) rather than replacing it --
-    this suite is the only one that ever points SSL_CERT_FILE at the result,
-    so nothing else is affected either way, but there's no reason to trust
-    less than "the real store plus one more CA" when it costs nothing extra.
-    The CA/server cert themselves are cached on disk and only regenerated if
-    missing -- regenerating them every run would be safe but pointless
-    churn, unlike the bundle extraction.
-    """
-    GUTENBERG_TLS_DIR.mkdir(parents=True, exist_ok=True)
-    ca_key = GUTENBERG_TLS_DIR / "ca.key"
-    ca_cert = GUTENBERG_TLS_DIR / "ca.pem"
-    server_key = GUTENBERG_TLS_DIR / "server.key"
-    server_cert = GUTENBERG_TLS_DIR / "server.pem"
-
-    if not ca_cert.exists():
-        subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
-                "-keyout", str(ca_key), "-out", str(ca_cert),
-                "-subj", "/CN=family-librarian-lab-gutenberg-ca",
-            ],
-            check=True, capture_output=True,
-        )
-
-    if not server_cert.exists():
-        server_csr = GUTENBERG_TLS_DIR / "server.csr"
-        ext_file = GUTENBERG_TLS_DIR / "server.ext"
-        ext_file.write_text("basicConstraints=CA:FALSE\nsubjectAltName=DNS:gutenberg-fixture\n")
-        subprocess.run(
-            [
-                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", str(server_key), "-out", str(server_csr),
-                "-subj", "/CN=gutenberg-fixture",
-            ],
-            check=True, capture_output=True,
-        )
-        subprocess.run(
-            [
-                "openssl", "x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
-                "-CAcreateserial", "-out", str(server_cert), "-days", "3650", "-extfile", str(ext_file),
-            ],
-            check=True, capture_output=True,
-        )
-
+    certs = tls_fixture.ensure_test_certificates(GUTENBERG_TLS_DIR, names=("gutenberg-fixture",), ip_addresses=())
+    shutil.copyfile(certs.ca_cert, GUTENBERG_TLS_DIR / "ca.pem")
+    shutil.copyfile(certs.server_cert, GUTENBERG_TLS_DIR / "server.pem")
     image = os.environ.get("FAMILY_LIBRARIAN_IMAGE", "family-librarian-lab:dev")
-    base_bundle = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "cat", image, "/etc/ssl/certs/ca-certificates.crt"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    GUTENBERG_CA_BUNDLE_PATH.write_text(base_bundle + "\n" + ca_cert.read_text())
+    tls_fixture.write_image_ca_bundle(image, certs.ca_cert, GUTENBERG_CA_BUNDLE_PATH)
 
     GUTENBERG_FIXTURE_ROOT.mkdir(parents=True, exist_ok=True)
     books = gutenberg_fixtures.diversity_books() + gutenberg_fixtures.SEARCH_TARGET_BOOKS
@@ -2341,76 +1983,11 @@ def ensure_gutenberg_fixture_tls() -> dict[str, str]:
 
 
 def ensure_smtp_fixture_tls() -> dict[str, str]:
-    """Suite-level setup (`@SUITE.setup`, tests/test_smtp.py): generates a
-    self-signed CA + server certificate for the suite's fixture SMTP catcher
-    (the `mailpit` compose service) and returns the `extra_env` overrides
-    that trust it.
-
-    TLS is not optional here: SmtpSecurityMode has no plaintext option (see
-    family-librarian's own SmtpSettings.cs doc comment, "Plaintext SMTP is
-    intentionally not an option") and MailKitSmtpTestSender's
-    SecureSocketOptions.StartTls REQUIRES the server to support STARTTLS and
-    presents a certificate MailKit validates against the app's own trust
-    store -- a self-signed cert the family-librarian container doesn't trust
-    would fail every case here (SslHandshakeException), not just ones that
-    mean to test that path. Same "extend the image's own trust store, don't
-    replace it" approach as ensure_gutenberg_fixture_tls(), deliberately
-    using a separate CA/bundle/mount rather than sharing that suite's: only
-    one suite is ever active in a given scenario, so there's no benefit to
-    merging them, and keeping them independent means neither suite's own
-    SSL_CERT_FILE override has to know the other exists.
-
-    The CA/server cert are cached on disk and only regenerated if missing --
-    confirmed for real (see this suite's own smoke test) that Mailpit
-    accepts them for STARTTLS and that MailKit's default certificate
-    validation accepts them once SSL_CERT_FILE points at the combined
-    bundle. The server cert's CN/SAN is `mailpit` -- clients.SMTP_INTERNAL_HOST,
-    the same name family-librarian's own container resolves on the Compose
-    network, so hostname validation matches for real, not just chain
-    validation.
-    """
-    SMTP_TLS_DIR.mkdir(parents=True, exist_ok=True)
-    ca_key = SMTP_TLS_DIR / "ca.key"
-    ca_cert = SMTP_TLS_DIR / "ca.pem"
-    server_key = SMTP_TLS_DIR / "server.key"
-    server_cert = SMTP_TLS_DIR / "server.pem"
-
-    if not ca_cert.exists():
-        subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
-                "-keyout", str(ca_key), "-out", str(ca_cert),
-                "-subj", "/CN=family-librarian-lab-smtp-ca",
-            ],
-            check=True, capture_output=True,
-        )
-
-    if not server_cert.exists():
-        server_csr = SMTP_TLS_DIR / "server.csr"
-        ext_file = SMTP_TLS_DIR / "server.ext"
-        ext_file.write_text(f"basicConstraints=CA:FALSE\nsubjectAltName=DNS:{clients.SMTP_INTERNAL_HOST}\n")
-        subprocess.run(
-            [
-                "openssl", "req", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", str(server_key), "-out", str(server_csr),
-                "-subj", f"/CN={clients.SMTP_INTERNAL_HOST}",
-            ],
-            check=True, capture_output=True,
-        )
-        subprocess.run(
-            [
-                "openssl", "x509", "-req", "-in", str(server_csr), "-CA", str(ca_cert), "-CAkey", str(ca_key),
-                "-CAcreateserial", "-out", str(server_cert), "-days", "3650", "-extfile", str(ext_file),
-            ],
-            check=True, capture_output=True,
-        )
-
+    certs = tls_fixture.ensure_test_certificates(SMTP_TLS_DIR, names=(clients.SMTP_INTERNAL_HOST,), ip_addresses=())
+    shutil.copyfile(certs.ca_cert, SMTP_TLS_DIR / "ca.pem")
+    shutil.copyfile(certs.server_cert, SMTP_TLS_DIR / "server.pem")
     image = os.environ.get("FAMILY_LIBRARIAN_IMAGE", "family-librarian-lab:dev")
-    base_bundle = subprocess.run(
-        ["docker", "run", "--rm", "--entrypoint", "cat", image, "/etc/ssl/certs/ca-certificates.crt"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    SMTP_CA_BUNDLE_PATH.write_text(base_bundle + "\n" + ca_cert.read_text())
+    tls_fixture.write_image_ca_bundle(image, certs.ca_cert, SMTP_CA_BUNDLE_PATH)
 
     return {
         "SSL_CERT_FILE": "/etc/ssl/lab-smtp-ca-bundle.pem",
@@ -2558,8 +2135,7 @@ class _BaseScenario:
         # ask for the two seeded Kindle readers explicitly rather than
         # getting them for free just because `cwa-local` is in profiles.
         self._seed_readers = seed_readers
-        suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S%f")
-        self.project_name = f"family-librarian-lab-{test_id.lower()}-{suffix}"
+        self.project_name = lab_common.unique_project_name("family-librarian-lab", test_id)
         # None: this scenario brings up its own postgres + migrate.
         self._database: str | None = None
         if shared_database_env:
@@ -4397,58 +3973,10 @@ LAB_PROJECT_PREFIX = "family-librarian-lab"
 
 
 def _down_all_projects(values: dict[str, str]) -> None:
-    """Tear down every family-librarian-lab-* Compose project Docker knows
-    about, regardless of profile or how it was created: the standard
-    `./lab up` project, the shared ClamAV project, or a scenario-run
-    project (`family-librarian-lab-<test-id>-<timestamp>`) left behind by a
-    crashed or interrupted `./lab run`.
-
-    `--all` (not just running projects) so a fully-stopped-but-not-removed
-    leftover is still caught. The prefix match is exact and case-sensitive
-    on purpose: a bare `docker compose ls` on this same host also lists an
-    entirely unrelated `family-librarian`/`family-librarian-debug` project
-    (someone's own separate, non-lab dev stack for the product itself) --
-    matching on "family-librarian" without the "-lab" would sweep that too.
-    """
-    # Provider stacks first, from their own files and dependents first.
-    stack_names = _down_stacks(values, volumes=True)
-    for name in stack_names:
+    for name in _down_stacks(values, volumes=True):
         print(f"Tore down provider stack {name}.", flush=True)
-
-    result = subprocess.run(
-        ["docker", "compose", "ls", "--all", "--format", "json"], capture_output=True, text=True, check=False
-    )
-    if result.returncode:
-        print(result.stderr, file=sys.stderr, end="")
-        raise SystemExit("Could not list Compose projects.")
-    try:
-        projects = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError as error:
-        raise SystemExit(f"Could not parse `docker compose ls` output: {error}") from error
-
-    names = sorted(
-        {
-            project["Name"]
-            for project in projects
-            if isinstance(project, dict) and str(project.get("Name", "")).startswith(LAB_PROJECT_PREFIX)
-        }
-    )
-    if not names:
-        print(f"No {LAB_PROJECT_PREFIX}* Compose projects found.", flush=True)
-        return
-
-    failures: list[str] = []
-    for name in names:
-        print(f"Tearing down {name}...", flush=True)
-        outcome = _compose(values, name, "down", "--volumes", "--remove-orphans", profiles=ALL_PROFILES, capture=True)
-        if outcome.returncode:
-            failures.append(name)
-            print(_redact(outcome.stderr, values), file=sys.stderr, end="")
-
-    ok_count = len(names) - len(failures)
-    print(f"Tore down {ok_count}/{len(names)} {LAB_PROJECT_PREFIX}* project(s).", flush=True)
-    if failures:
-        raise SystemExit(f"Failed to tear down: {', '.join(failures)} -- see output above.")
+    names = lab_common.compose_down_all(remove_volumes=True)
+    print(f"Tore down {len(names)} {LAB_PROJECT_PREFIX} project(s).", flush=True)
 
 
 def _profiles_for(suite: Suite) -> tuple[str, ...]:
@@ -4594,25 +4122,9 @@ def _check_no_conflicting_containers(values: dict[str, str]) -> None:
         "abs": int(values.get("FAMILY_LIBRARIAN_ABS_HOST_PORT", clients.ABS_DEFAULT_HOST_PORT)),
         "mailpit": int(values.get("FAMILY_LIBRARIAN_SMTP_HOST_PORT", clients.SMTP_DEFAULT_HOST_PORT)),
     }
-    result = subprocess.run(["docker", "ps", "--format", "{{.Names}}\t{{.Ports}}"], capture_output=True, text=True, check=False)
-    if result.returncode:
-        # Don't block a run just because this diagnostic itself couldn't run
-        # (docker CLI missing/misbehaving) -- the real `up` call will fail
-        # loudly on its own if docker is genuinely unusable.
-        return
-
-    conflicts: list[str] = []
-    for line in result.stdout.splitlines():
-        name, _, ports = line.partition("\t")
-        if not name:
-            continue
-        if name.startswith((SHARED_CWA_PROJECT, SHARED_POSTGRES_PROJECT, SHARED_CLAMAV_PROJECT)):
-            # The run's own shared services: ensure_shared_*() takes these
-            # down and starts them fresh, so a leftover is not a conflict.
-            continue
-        for label, port in fixed_ports.items():
-            if f":{port}->" in ports:
-                conflicts.append(f"  {name}  (holding {label}'s port {port})")
+    conflicts = [f"  {name}  (holding {label}'s port {port})" for name, label, port in
+        lab_compose.published_port_conflicts(fixed_ports,
+            exclude_prefixes=(SHARED_CWA_PROJECT, SHARED_POSTGRES_PROJECT, SHARED_CLAMAV_PROJECT), docker=_docker)]
 
     if conflicts:
         raise SystemExit(
@@ -4654,93 +4166,23 @@ def _describe_run_plan(args: argparse.Namespace) -> RunPlan:
 
 
 def _write_se_lab_report_record(
-    *,
-    selector: str,
-    all_results: list,
-    failed: bool,
-    started_at: datetime,
-    completed_at: datetime,
-    run_directory: Path,
+    *, selector: str, all_results: list, failed: bool, started_at: datetime,
+    completed_at: datetime, run_directory: Path,
 ) -> None:
-    """Additive: also populate se-lab's own generic report/status mechanism
-    (`report run`/`report latest`) alongside this lab's own
-    results-<suite>.json / results-suite-run.json files.
-
-    Confirmed broken for this lab until now, not by anything this run
-    itself does wrong: se-lab's report/artifact system was ported wholesale
-    during se-lab's original bootstrap, classified "generic" by grepping
-    m3undle-lab's common.py for product-specific string references -- never
-    actually verified against a real consumer calling it end to end.
-    `./lab report latest` returned "No recorded lab run." even immediately
-    after a real, successful run, for both family-librarian-lab and
-    m3undle-lab. This function is the first real integration proof; it must
-    never mask or replace the results this lab's own artifacts already
-    provide, only add to them, so any failure here is a warning, not a
-    raised error.
-    """
     try:
-        lab_root_commit = lab_common.git_commit(REPO_ROOT, short=True)
-        lab_root_branch = lab_common.git_branch(REPO_ROOT)
         product_is_checkout = lab_common.is_git_checkout(lab_common.repo_dir())
         product_branch = lab_common.repo_current_branch() if product_is_checkout else None
         product_commit = lab_common.repo_head_commit(short=True) if product_is_checkout else None
-        started_iso = started_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-        completed_iso = completed_at.strftime("%Y-%m-%dT%H:%M:%SZ")
-        duration_seconds = (completed_at - started_at).total_seconds()
-
-        se_run_id, se_summary_path, _ = lab_common.create_results_run(f"suites-{selector}")
-        se_summary_path.write_text(
-            json.dumps(
-                {
-                    "metadata": {
-                        "run_id": se_run_id,
-                        "lab_repo_branch": lab_root_branch,
-                        "lab_repo_commit": lab_root_commit,
-                        "product_branch": product_branch,
-                        "product_commit": product_commit,
-                        "hostname": lab_common.current_hostname(),
-                        "timestamp_utc": started_iso,
-                        "completed_at_utc": completed_iso,
-                        "duration_seconds": duration_seconds,
-                    },
-                    "suites": [
-                        {
-                            "suite": result.suite_name,
-                            "status": (
-                                "FAIL" if (result.failed or result.drifted or not result.setup_ok) else "PASS"
-                            ),
-                            "passed": result.passed,
-                            "failed": result.failed,
-                            "skipped": result.skipped,
-                            "elapsed_seconds": result.duration_seconds,
-                        }
-                        for result in all_results
-                    ],
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        lab_common.write_latest_artifact_record(
-            {
-                "kind": "run-summary",
-                "run_id": se_run_id,
-                "status": "FAIL" if failed else "PASS",
-                "host": lab_common.current_hostname(),
+        write_suite_run_summary(
+            all_results, results_dir=run_directory, started_at=started_at, completed_at=completed_at,
+            summary_path=lab_common.runtime_run_summary_path(run_directory.name),
+            failed=failed, metadata={
                 "source_type": "branch" if product_branch else None,
-                "source_ref": product_branch,
-                "product_commit": product_commit,
-                "lab_commit": lab_root_commit,
-                "started_at_utc": started_iso,
-                "completed_at_utc": completed_iso,
-                "duration_seconds": duration_seconds,
-                "summary_path": str(se_summary_path),
-                "artifacts_dir": str(run_directory),
-            }
+                "source_ref": product_branch, "product_commit": product_commit,
+                "selector": selector,
+            },
         )
-    except Exception as error:  # never let se-lab's parallel reporting mask a real test result
+    except Exception as error:
         print(f"Warning: could not populate se-lab's shared report/status record: {error}", file=sys.stderr)
 
 
@@ -4880,100 +4322,3 @@ def handle_run(args: argparse.Namespace, config: object) -> int:
         run_report.print()
 
         return 1 if failed else 0
-
-
-def _configure_report_failed(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument(
-        "--from-run", default=None, help="A results/ run directory name to inspect (default: the most recent run)"
-    )
-    parser.add_argument("--include-skipped", action="store_true", help="Also list skipped cases, not just failed ones")
-
-
-def _resolve_run_directory(from_run: str | None) -> Path:
-    if from_run:
-        candidate = RESULTS_ROOT / from_run
-        if not candidate.is_dir():
-            raise SystemExit(f"No such run directory: {candidate}")
-        return candidate
-    # Every `lab run` writes to a directory named "<timestamp>-suites-<selector>"
-    # (see handle_run) -- sorted by name, the newest timestamp sorts last.
-    candidates = sorted(RESULTS_ROOT.glob("*-suites-*"))
-    if not candidates:
-        raise SystemExit(f"No runs found under {RESULTS_ROOT}. Run './lab run' first.")
-    return candidates[-1]
-
-
-_CASE_STAMP_LENGTH = len("YYYYmmddTHHMMSS")
-
-
-def _find_case_artifact_dir(case_id: str, started: str, finished: str) -> Path | None:
-    """The folder this run saved for the case (compose-logs.txt, api-trace.json), or None.
-
-    Case folders are named "<time>-<project>" and results/ holds many runs, so only folders created between this
-    run's start and end count. A case that failed before its containers started saved none, and an older run's
-    folder for the same case would describe a different failure. A case can open its scenario under a suffixed id
-    (CWA-S-02 also uses "cwa-s-02-key"); the newest of this run's folders wins.
-    """
-    needle = f"-{LAB_PROJECT_PREFIX}-{case_id.lower()}-"
-    matches = [
-        path
-        for path in RESULTS_ROOT.glob(f"*-{LAB_PROJECT_PREFIX}-*")
-        if path.is_dir() and needle in path.name.lower() and started <= path.name[:_CASE_STAMP_LENGTH] <= finished
-    ]
-    return max(matches, key=lambda path: path.name, default=None)
-
-
-def _run_time_window(run_directory: Path, suite_run: dict) -> tuple[str, str]:
-    """When a run began and ended, as the second-precision stamps case folder names start with."""
-    finished = suite_run.get("completed_at_utc")
-    if not finished:
-        # Runs recorded before this field existed: their summary was written as they ended.
-        written = (run_directory / "results-suite-run.json").stat().st_mtime
-        finished = datetime.fromtimestamp(written, UTC).strftime("%Y%m%dT%H%M%S")
-    return run_directory.name[:_CASE_STAMP_LENGTH], str(finished)[:_CASE_STAMP_LENGTH]
-
-
-@registry.command(
-    "report failed",
-    help="Show just the failed (optionally also skipped) cases from a run, not the full firehose",
-    configure=_configure_report_failed,
-)
-def handle_report_failed(args: argparse.Namespace, config: object) -> int:
-    run_directory = _resolve_run_directory(args.from_run)
-    suite_run_path = run_directory / "results-suite-run.json"
-    if not suite_run_path.is_file():
-        raise SystemExit(f"No results-suite-run.json in {run_directory}")
-    suite_run = json.loads(suite_run_path.read_text(encoding="utf-8"))
-
-    started, finished = _run_time_window(run_directory, suite_run)
-
-    wanted = {"fail"} | ({"skip"} if args.include_skipped else set())
-    found = False
-    print(f"Run: {run_directory.name}\n", flush=True)
-    for suite_entry in suite_run.get("suites", []):
-        suite_name = suite_entry.get("suite")
-        if suite_entry.get("setup_error"):
-            found = True
-            print(f"[{suite_name}] SUITE SETUP FAILED: {suite_entry['setup_error']}")
-            continue
-        result_path = run_directory / str(suite_entry.get("result", ""))
-        if not result_path.is_file():
-            continue
-        suite_results = json.loads(result_path.read_text(encoding="utf-8"))
-        for case in suite_results.get("results", []):
-            status = case.get("status")
-            if status not in wanted:
-                continue
-            found = True
-            case_id = case.get("name", "?")
-            print(f"[{suite_name}] {str(status).upper()} {case_id}: {case.get('message', '')}")
-            artifact_dir = _find_case_artifact_dir(case_id, started, finished)
-            if artifact_dir is not None:
-                print(f"    logs: {artifact_dir}")
-            else:
-                print("    logs: this run saved none for this case (it may have failed before its containers started)")
-
-    if not found:
-        suffix = "" if args.include_skipped else " (pass --include-skipped to also see skips)"
-        print(f"No failed cases in this run.{suffix}")
-    return 0

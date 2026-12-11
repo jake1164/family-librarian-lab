@@ -163,7 +163,7 @@ its settings forms, with readback verification. Automatic duplicate scanning has
 SQLite deadlock that can stop OPDS/HTTP responses after import; the lab independently asserts
 exact destination counts and retains duplicate-import detection in its tests.
 
-`./lab report failed` links a case's log folder only if the reported run created it. A case that failed before its
+`./lab report failed` is provided by se-lab. It links a case's log folder only if the reported run created it. A case that failed before its
 containers started has none. The run summary lists the product commit and the lab commit separately.
 
 ## CWA and Audiobookshelf destinations
@@ -521,3 +521,14 @@ fixture reaches which path.
 Both need the FL checkout the lab builds to be on a branch that has the fixtures (`samples/FamilyLibrarian.SampleProvider`
 and the demo catalog), committed and pushed. Not covered: the 7-day reminder, `1`/`2` replies from Matrix (the shared
 Matrix client cannot send a reply relation) and a non-participant's Matrix answer.
+
+
+## Shared harness ownership
+
+Compose execution/status, dependency stack recovery, run reporting, diagnostic redaction/capture, verified volume copies,
+HTTP/polling, TLS/CRL/SSH fixtures, Element config and checkout/build identity mechanisms come from se-lab's
+[shared consumer operations](se-lab/docs/design.md#shared-consumer-operations). This lab owns provider registry mappings,
+book/reader workflows, destination configuration, database reset rules, readiness requirements and artifact metadata.
+
+TLS fixtures retain a valid matching identity while services are reused. Expired or incomplete material is renewed by
+the shared helper; consumer-specific `.pem` mount paths and trust-bundle locations stay the same.

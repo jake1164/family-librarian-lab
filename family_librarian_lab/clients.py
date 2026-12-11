@@ -1,24 +1,9 @@
-"""Real CWA and Audiobookshelf helpers for the lab's cwa-local/abs profiles.
+"""Product-specific CWA, Audiobookshelf and acquisition-provider clients.
 
-MailpitClient is re-exported from se-lab (agent.simulators.smtp), not
-redefined here -- it was already 100% Mailpit-protocol-only with zero
-Family Librarian knowledge, so it moved to se-lab as a reusable fixture
-client rather than staying a copy only this lab could import. Import it
-from here (clients.MailpitClient, unchanged for every existing call site)
-or directly from agent.simulators.smtp -- both are the same class.
-
-Not se-lab ClientPlugins: se-lab's generic `clients up/down/reset` commands
-(agent/commands/clients.py) all route through agent.common.compose_up()/
-compose_command(), which requires docker-config/docker-compose.yaml and a
-COMPOSE_PROFILES env var -- the same runtime-compose-file mechanism this lab
-deliberately does not use (see commands.py's own `_compose()`, kept separate
-for per-case Compose project isolation since m3undle-lab-public's session).
-Forcing CWA/ABS onto that generic path would hit the same class of
-Compose-profile bug already found and fixed once this session (`clients
-down` missing containers outside the active profile scope) -- so these are
-plain helper classes driven directly from suite setup/case code instead,
-covering exactly what a suite needs: bring the destination to a known-ready
-state, and independently verify a published item actually landed in it.
+Raw HTTP, Mailpit, Matrix, SSH credentials and Element configuration come from
+se-lab. This module supplies product URLs, protocol workflows and destination
+assertions. Compose topology is selected in commands.py and executed through
+se-lab's explicit-project API rather than a separate subprocess implementation.
 """
 
 from __future__ import annotations
@@ -38,10 +23,11 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from agent.simulators import matrix as matrix_fixture
+from agent import http as http_fixture
+from agent.fixtures.ssh import ensure_test_keypair
 from agent.simulators import smtp as smtp_fixture
 from agent.simulators.matrix import MatrixTestClient  # noqa: F401 -- re-exported for suite use
 from agent.simulators.smtp import MailpitClient  # noqa: F401 -- re-exported, see module docstring
@@ -278,29 +264,8 @@ ELEMENT_DEFAULT_HOST_PORT = 18009
 
 
 def ensure_element_config(directory: Path, homeserver_url: str) -> Path:
-    """Writes Element's config.json, pointed at the lab homeserver as a *browser* reaches it, and returns its path.
-
-    Element runs in the person's browser, so the homeserver address must be the host-reachable one (the same
-    LAB_EXTERNAL_HOST-aware URL the lab prints), not the Compose-internal `matrix:8008` that Family Librarian itself
-    uses. That differs per host, so this is generated rather than tracked. It is rewritten only when its content
-    changes, and locks the client to the lab homeserver (no custom servers, guests or email login)."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "config.json"
-    text = json.dumps(
-        {
-            "default_server_config": {"m.homeserver": {"base_url": homeserver_url, "server_name": MATRIX_SERVER_NAME}},
-            "brand": "Family Librarian lab Element",
-            "disable_custom_urls": True,
-            "disable_guests": True,
-            "disable_3pid_login": True,
-            "show_labs_settings": False,
-        },
-        indent=2,
-    ) + "\n"
-    if not path.exists() or path.read_text(encoding="utf-8") != text:
-        path.write_text(text, encoding="utf-8")
-    path.chmod(0o644)
-    return path
+    return matrix_fixture.ensure_element_config(directory, homeserver_url,
+        server_name=MATRIX_SERVER_NAME, brand="Family Librarian lab Element")
 
 
 def wait_for_matrix_ready(base_url: str, *, timeout_seconds: float = 60.0) -> None:
@@ -319,38 +284,7 @@ def wait_for_matrix_ready(base_url: str, *, timeout_seconds: float = 60.0) -> No
 _BOOK_ID_PATTERN = re.compile(r"/opds/(?:book|download)/(\d+)")
 
 
-def _http(
-    url: str,
-    *,
-    method: str = "GET",
-    json_body: object | None = None,
-    data: bytes | None = None,
-    headers: dict[str, str] | None = None,
-    basic_auth: tuple[str, str] | None = None,
-    bearer_token: str | None = None,
-    timeout: float = 15.0,
-) -> tuple[int, bytes]:
-    request_headers = dict(headers or {})
-    if json_body is not None:
-        if data is not None:
-            raise ValueError("Specify either json_body or data, not both.")
-        data = json.dumps(json_body).encode("utf-8")
-        request_headers["Content-Type"] = "application/json"
-    if basic_auth is not None:
-        raw = f"{basic_auth[0]}:{basic_auth[1]}".encode("utf-8")
-        request_headers["Authorization"] = "Basic " + base64.b64encode(raw).decode("ascii")
-    if bearer_token is not None:
-        request_headers["Authorization"] = f"Bearer {bearer_token}"
-    request = Request(url, data=data, headers=request_headers, method=method)
-    try:
-        with urlopen(request, timeout=timeout) as response:  # local Compose URL supplied by the lab
-            return response.status, response.read()
-    except HTTPError as error:
-        return error.code, error.read()
-    except (URLError, OSError, http.client.HTTPException):
-        # urllib wraps only send-side failures in URLError; a destination that closes the connection while we read
-        # the response (http.client.RemoteDisconnected, a reset) must read as "not reachable yet" so pollers retry.
-        return 0, b""
+_http = http_fixture.request
 
 
 class SearchReviewControl:
@@ -906,29 +840,7 @@ def _parse_matching_books_with_language(
     return matches
 
 
-def ensure_sftp_test_keypair(directory: Path) -> tuple[str, Path]:
-    """Idempotently generates a disposable ed25519 keypair used only to
-    authenticate the lab's own probe/upload to the throwaway cwa-sftp-key
-    sidecar -- never a real deployment's credential, and safe to leave on
-    disk across runs since every SFTP server it talks to is itself a fresh,
-    disposable container. Returns (private_key_pem_text, public_key_directory)
-    -- the directory is what compose.base.yaml bind-mounts at
-    /home/cwaftp/.ssh/keys, atmoz/sftp's documented "any *.pub file here is an
-    authorized key" location."""
-    directory.mkdir(parents=True, exist_ok=True)
-    private_path = directory / "id_ed25519"
-    public_path = directory / "id_ed25519.pub"
-    if not private_path.exists():
-        subprocess.run(
-            [
-                "ssh-keygen", "-t", "ed25519", "-N", "", "-C", "family-librarian-lab-sftp-test",
-                "-f", str(private_path),
-            ],
-            check=True,
-            capture_output=True,
-        )
-        public_path.chmod(0o644)
-    return private_path.read_text(encoding="utf-8"), directory
+ensure_sftp_test_keypair = ensure_test_keypair
 
 
 @dataclass(slots=True)

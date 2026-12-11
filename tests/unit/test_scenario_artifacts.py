@@ -7,6 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from agent.reporting.suites import find_case_artifact_dir
+
 from family_librarian_lab.commands import _BaseScenario
 from family_librarian_lab import commands
 
@@ -20,7 +22,8 @@ class ScenarioArtifactTests(unittest.TestCase):
                     patch.object(commands, "_compose", return_value=result), \
                     patch.object(commands.subprocess, "run", return_value=result):
                 record_path = commands._capture_result({}, "family-librarian-lab-ct-01-123", {}, "pass", case_id="CT-02")
-                found = commands._find_case_artifact_dir("CT-02", "00000000T000000", "99999999T999999")
+                found = find_case_artifact_dir("CT-02", "00000000T000000", "99999999T999999",
+                                               root=Path(directory), project_prefix=commands.LAB_PROJECT_PREFIX)
                 self.assertEqual(found, record_path.parent)
                 self.assertEqual(json.loads(record_path.read_text())["compose_project"], "family-librarian-lab-ct-01-123")
 
