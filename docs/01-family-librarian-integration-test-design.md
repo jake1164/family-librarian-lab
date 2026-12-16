@@ -344,9 +344,9 @@ job identity; unresolved submissions block reset. No per-case container restart.
 |---|---|
 | SUP-01 | An already eligible approved copy crosses real FL validation and reaches CWA; staged bytes match the original and the processing file is independent. |
 | SUP-02 | A free-only approval adds nothing while counted; fresh free eligibility completes delivery without another approval. |
-| SUP-03 | Counted override requires its separate acknowledgement before one download and delivery. |
-| SUP-04 | Expiry uses no failed attempt and retains the copy; selecting it again creates a new job and offer. |
-| SUP-05 | Invalidation releases the format without failure; actions return only after explicit source-policy restoration. |
+| SUP-03 | A counted download requires its separate acknowledgement before one download and delivery. |
+| SUP-04 | A wait that runs out pauses the job with no failed attempt; resuming the same job under its new offer waits again and delivers. |
+| SUP-05 | Invalidation releases the format without failure; after explicit source-policy restoration a new offer can be approved. |
 | SUP-06 | An uncertain add that exists is reconciled and adopted, with exactly one add and no failure. |
 | SUP-07 | Confirmed absence permits a fresh eligibility check and one retry within the window, with exactly two adds total. |
 

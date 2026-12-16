@@ -32,11 +32,11 @@ SUITE = suite(
     extra_profiles=(clients.SUPERVISED_PROVIDER_PROFILE, clients.CWA_PROFILE),
 )
 
-# The runtime's three approval actions (the provider's own ids; FL only sends back what it was offered).
-FREE, COUNTED, OVERRIDE = "when-free", "allow-cost", "override-cost"
+# The runtime's two approval actions (the provider's own ids; FL only sends back what it was offered).
+FREE, COUNTED = "when-free", "allow-cost"
 RELEASE = "The Hobbit - J. R. R. Tolkien.epub"
 TITLE, AUTHOR = "The Hobbit", "J. R. R. Tolkien"
-# Longer than the runtime's default approval window (an hour) so one control call expires it.
+# Longer than the runtime's default waiting time (an hour) so one control call expires it.
 PAST_THE_WINDOW = 3700
 # Past the runtime's second eligibility check, so a changed source state is read without waiting.
 PAST_THE_NEXT_CHECK = 130
@@ -229,22 +229,22 @@ def conditional_approval_waits_then_downloads_when_the_release_becomes_free(ctx,
 
 
 @SUITE.case("SUP-03")
-def override_needs_its_own_acknowledgement_and_then_downloads_a_counted_release(ctx, scenario_factory):
-    """An override that permits a cost is refused without the separate acknowledgement and sends nothing; with it, the
+def counted_download_needs_its_own_acknowledgement_and_then_downloads_a_counted_release(ctx, scenario_factory):
+    """A choice that counts the download is refused without the separate acknowledgement and sends nothing; with it, the
     counted release is added and delivered."""
     def operation() -> dict[str, object]:
         with scenario_factory("SUP-03") as scenario:
             case = Case(scenario, factor=1)
             case.request_the_copy()
             offer = case.offer()
-            override = next((item for item in offer["actions"] if item["id"] == OVERRIDE), None)
-            assert override is not None and override["allowsCost"] is True and override.get("acknowledgement"), offer
+            counted = next((item for item in offer["actions"] if item["id"] == COUNTED), None)
+            assert counted is not None and counted["allowsCost"] is True and counted.get("acknowledgement"), offer
             refused = case.api.approve_provider_copy(
-                case.job_id, offer["offerId"], OVERRIDE, confirmed=True, acknowledged=False)
+                case.job_id, offer["offerId"], COUNTED, confirmed=True, acknowledged=False)
             assert refused.status != 200 or (refused.body or {}).get("outcome") != "Applied", refused.body
             assert case.authorization() in (None, "none"), "Nothing may be approved without the acknowledgement."
             assert case.runtime()["addRequests"] == 0
-            assert case.approve(OVERRIDE, acknowledged=True)["outcome"] == "Applied"
+            assert case.approve(COUNTED, acknowledged=True)["outcome"] == "Applied"
             detail = case.assert_delivered()
             assert case.runtime()["addRequests"] == 1, case.runtime()
             return detail
@@ -253,30 +253,32 @@ def override_needs_its_own_acknowledgement_and_then_downloads_a_counted_release(
 
 
 @SUITE.case("SUP-04")
-def an_expired_approval_ends_cleanly_and_the_retained_copy_can_be_approved_anew(ctx, scenario_factory):
-    """The window runs out while the release is still counted: the job ends (it is terminal, not a failed download), the
-    format is released with no failure or ruled-out copy, and the retained copy is requested again as a new job with
-    its own offer, which is approved."""
+def an_approval_that_waits_too_long_pauses_and_is_resumed_on_the_same_job(ctx, scenario_factory):
+    """The waiting time runs out while the release is still counted: the job pauses (not a failed download, no copy
+    ruled out) under a new offer, and resuming that same job waits again until the release becomes free."""
     def operation() -> dict[str, object]:
         with scenario_factory("SUP-04") as scenario:
             case = Case(scenario, factor=1)
-            old_job = case.request_the_copy()
+            case.request_the_copy()
             first_offer = case.offer()["offerId"]
             assert case.approve(FREE)["outcome"] == "Applied"
             case.control.control(advanceSeconds=PAST_THE_WINDOW)
-            _wait("the approval to end", lambda: case.attempts("ApprovalEnded") == 1)
+            paused = _wait("the wait to be reported as paused", lambda: next(
+                (item for item in case.approvals()["approvals"]
+                 if item["jobId"] == case.job_id and item["phase"] == "paused" and item["offerId"]
+                 and item["actions"] and item["canApprove"]), None))
+            assert paused["offerId"] != first_offer, "A paused job carries a new offer."
+            assert case.authorization() != "active", case.approvals()
             case.assert_not_a_failure()
-            assert old_job not in [item["jobId"] for item in case.approvals()["approvals"]],                 "The ended job must no longer be offered; it is terminal."
-            assert case.history(), "The history must say what happened to the approval."
+            assert case.attempts("ApprovalEnded") == 0, "Pausing ends nothing: the job stays open."
 
-            new_job = case.request_the_retained_copy()
-            assert new_job != old_job, "An ended approval is approved again through a new job."
-            renewed = case.offer()
-            assert renewed["offerId"] != first_offer, "A new job carries a new offer."
             assert case.approve(FREE)["outcome"] == "Applied"
             assert case.authorization() == "active", case.approvals()
             assert case.runtime()["addRequests"] == 0, "Still counted: nothing is added under a free-only approval."
-            return {"request_id": case.request_id, "old_job": old_job, "new_job": new_job, "history": case.history()}
+            case.control.control(factor=0, advanceSeconds=PAST_THE_NEXT_CHECK)
+            detail = case.assert_delivered()
+            assert case.runtime()["addRequests"] == 1, case.runtime()
+            return detail
 
     _run(ctx, "SUP-04", operation)
 
@@ -284,7 +286,7 @@ def an_expired_approval_ends_cleanly_and_the_retained_copy_can_be_approved_anew(
 @SUITE.case("SUP-05")
 def an_approval_invalidated_at_the_source_releases_the_format_without_failing(ctx, scenario_factory):
     """The source withdraws permission (its rules changed) after approval: FL records no failure and no ruled-out copy
-    and releases the hold. Only once the source's policy is restored is the copy approvable again."""
+    and releases the hold. Once the source's policy is restored the copy is approvable again under a new offer."""
     def operation() -> dict[str, object]:
         with scenario_factory("SUP-05") as scenario:
             case = Case(scenario, factor=1)
