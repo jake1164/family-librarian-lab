@@ -158,7 +158,7 @@ result. Its logs and Docker state, including recent health checks, are saved fir
 `results/<time>-shared-cwa-diagnostics/`, and the run summary says how often CWA was replaced. A replacement is a
 reason to look at those files, even when every later case passes.
 
-The disposable CWA has artifact rewriting and automatic duplicate detection disabled through
+The disposable CWA has artifact rewriting, duplicate detection and automatic duplicate scans disabled through
 its settings forms, with readback verification. Automatic duplicate scanning has an upstream
 SQLite deadlock that can stop OPDS/HTTP responses after import; the lab independently asserts
 exact destination counts and retains duplicate-import detection in its tests.

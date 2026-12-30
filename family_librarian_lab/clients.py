@@ -624,6 +624,9 @@ class CwaAdminSession:
         The lab asserts exact destination counts itself. CWA's automatic SQL
         duplicate scan can deadlock its shared SQLite connection during import
         (upstream #1355); it is outside the publishing boundary under test.
+        `duplicate_scan_enabled` is what starts that scan after an import.
+        `duplicate_detection_enabled` alone does not stop it: the scan runs its
+        SQL without reading that setting.
         """
         if not self.sign_in():
             raise AssertionError("CWA admin sign-in failed while configuring artifact preservation.")
@@ -631,7 +634,7 @@ class CwaAdminSession:
             ("/admin/config", "/admin/ajaxconfig", ("config_embed_metadata",)),
             ("/cwa-settings", "/cwa-settings", ("auto_convert", "auto_metadata_enforcement",
                                                  "kindle_epub_fixer", "auto_metadata_fetch_enabled",
-                                                 "duplicate_detection_enabled")),
+                                                 "duplicate_detection_enabled", "duplicate_scan_enabled")),
         )
         for page_path, save_path, flags in settings:
             status, page = self._get(page_path)
