@@ -38,16 +38,23 @@ scenario once the app exposes a trigger for it"):
 
 from __future__ import annotations
 
+import base64
 import json
 import re
+import struct
 import time
+import urllib.request
+import zlib
 from typing import Any, Callable
 from urllib.parse import quote
 
 from agent.suites import suite
 
 from family_librarian_lab import clients
-from family_librarian_lab.commands import ensure_shared_clamav, ensure_smtp_fixture_tls, teardown_shared_clamav
+from family_librarian_lab.commands import (
+    FL_MODEL_ROLES, ensure_shared_clamav, ensure_smtp_fixture_tls, teardown_shared_clamav,
+)
+from family_librarian_lab.search_review_fixture import COVER_SCENARIO
 
 SUITE = suite(
     "matrix",
@@ -61,7 +68,8 @@ SUITE = suite(
     # both providers at once, so both destinations need to be up for every
     # case in this suite (scenario_factory brings up the same profile set
     # for all of a suite's cases, not per-case).
-    extra_profiles=(clients.MATRIX_PROFILE, clients.CWA_PROFILE, clients.SMTP_PROFILE),
+    # search-review supplies MTX-09's scripted vision model: one small stdlib container, no extra stack.
+    extra_profiles=(clients.MATRIX_PROFILE, clients.CWA_PROFILE, clients.SMTP_PROFILE, clients.SEARCH_REVIEW_PROFILE),
 )
 
 _VERIFICATION_CODE_PATTERN = re.compile(r"\b(\d{6})\b")
@@ -424,6 +432,88 @@ def a_sixth_code_within_the_window_is_refused_with_an_explanation(ctx, scenario_
             return {"status": refused.status}
 
     _run(ctx, "MTX-08", operation)
+
+
+_PHOTO_DETAIL = b"LAB-PRIVATE-LOCATION"
+
+
+def _photo() -> bytes:
+    """A real 1200x1600 PNG (the homeserver decodes it to scale it) carrying a private text detail."""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\0" + bytes([row * 255 // 1600]) * 1200 for row in range(1600))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1200, 1600, 8, 0, 0, 0, 0))
+            + chunk(b"tEXt", b"Comment\0" + _PHOTO_DETAIL) + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def _send_photo(household, room: str, caption: str) -> None:
+    upload = urllib.request.Request(
+        f"{household.base_url}/_matrix/media/v3/upload?filename=cover.png", data=_photo(), method="POST",
+        headers={"Content-Type": "image/png", "Authorization": f"Bearer {household.access_token}"})
+    with urllib.request.urlopen(upload, timeout=15) as response:
+        content_uri = json.loads(response.read())["content_uri"]
+    household._request(  # noqa: SLF001
+        "PUT", f"/_matrix/client/v3/rooms/{quote(room, safe='')}/send/m.room.message/photo-{time.monotonic_ns()}",
+        {"msgtype": "m.image", "url": content_uri, "body": caption, "filename": "cover.png",
+         "info": {"mimetype": "image/png", "w": 1200, "h": 1600}})
+
+
+@SUITE.case("MTX-09")
+def a_cover_photo_with_a_question_is_answered_and_never_requests_by_itself(ctx, scenario_factory):
+    """The product's own tests script the homeserver. This proves the real one's authenticated media download and
+    scaling, captions, and that what the model receives no longer carries the picture's embedded details."""
+    def operation() -> dict[str, object]:
+        with scenario_factory("MTX-09") as scenario:
+            _require_matrix(scenario)
+            household, reader = scenario.matrix_household, scenario.matrix_reader
+            control = scenario.search_review_control()
+            control.configure(COVER_SCENARIO)
+            scenario.api.configure_model_gateway(
+                endpoint_url=f"{clients.SEARCH_REVIEW_INTERNAL_URL}/v1", api_key=None, roles=[
+                    {"role": role, "isEnabled": role == "VisionCoverIdentification", "placement": "Local",
+                     "localModel": "lab/vision", "cloudModel": None, "reasoning": "Disabled"} for role in FL_MODEL_ROLES])
+            chat = scenario.api._request("PUT", "/api/v1/admin/chat/settings", json_body={"matrixEnabled": True})  # noqa: SLF001
+            if chat.status != 200 or not chat.body.get("matrixConnectionReady"):
+                raise AssertionError(f"Matrix chat could not be turned on: {chat!r}")
+            room = _link_household_member(scenario)
+
+            def answer(send: Callable[[], object], expected: str) -> str:
+                send()
+                reply = household.wait_for_message(
+                    room_id=room, predicate=lambda _room, text: re.search(expected, text) is not None,
+                    timeout=_INBOUND_TIMEOUT_SECONDS)
+                if reply is None:
+                    raise AssertionError(f"No reply matching {expected!r}; model calls: {len(control.state()['modelCalls'])}")
+                return reply[1]
+
+            offered = answer(lambda: _send_photo(household, room, "get the ebook please"),
+                             r"Reply with a number to request it as ebook")
+            if scenario.api.list_requests():
+                raise AssertionError("A photo with a message created a request before the member picked a book.")
+            requested = answer(lambda: household.send_message(room, "1"), r"Requested “")
+            if len(scenario.api.list_requests()) != 1:
+                raise AssertionError("Picking the book did not create exactly one request.")
+
+            # Several catalog records may fit the cover, depending on the sources the lab has on.
+            answered = answer(lambda: _send_photo(household, room, "do we have this?"),
+                              r"That looks like “The Hobbit”|Reply with the number of your book")
+            if "Reply with the number" in answered:
+                answered = answer(lambda: household.send_message(room, "1"), r"The Hobbit")
+
+            calls = control.state()["modelCalls"]
+            sent = json.dumps(calls)
+            pictures = [base64.b64decode(value) for value in re.findall(r"data:image/[a-z]+;base64,([A-Za-z0-9+/=]+)", sent)]
+            if len(calls) != 2 or len(pictures) != 2:
+                raise AssertionError(f"Expected one picture in each of two model calls: {len(calls)} calls, {len(pictures)} pictures.")
+            if any(_PHOTO_DETAIL in picture for picture in pictures):
+                raise AssertionError("The picture's embedded details reached the model.")
+            if "get the ebook" in sent or "do we have this" in sent:
+                raise AssertionError("The member's message was sent along with the picture.")
+            return {"offered": offered, "requested": requested, "answered": answered,
+                    "picture_bytes": [len(picture) for picture in pictures]}
+
+    _run(ctx, "MTX-09", operation)
 
 
 def _setup_step(overview: dict[str, Any], name: str) -> tuple[bool, bool]:

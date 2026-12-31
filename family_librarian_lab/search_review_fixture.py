@@ -43,6 +43,9 @@ RELEASE_SCENARIOS = {"author", "off", "role-off", "inconclusive", "title", "lang
 SCENARIOS |= {"release-" + name for name in RELEASE_SCENARIOS}
 EXCERPT_SCENARIOS = {"sample", "abridged", "german", "isbn", "injection", "off", "cloud", "invalid-json", "transport", "unknown", "echo"}
 SCENARIOS |= {"excerpt-" + name for name in EXCERPT_SCENARIOS}
+# A vision model that reads one cover: used by the Matrix photo case, which has no other model role on.
+COVER_SCENARIO = "cover-hobbit"
+SCENARIOS.add(COVER_SCENARIO)
 
 
 def is_source(value: str) -> bool:
@@ -112,6 +115,8 @@ class Fixture:
                 return completion(self.release_reply(body))
             if self.scenario.startswith("excerpt-"):
                 return completion(self.excerpt_reply(body))
+            if self.scenario == COVER_SCENARIO:
+                return completion({"schema": "cover-identification/1", "legible": True, "title": "The Hobbit", "author": None})
             value = {"duplicate": TITLE, "url": "https://example.test/book", "too-long": "x" * 121}.get(self.scenario, ALIAS)
             reply = {"schema": "search-guidance/1", "give_up": self.scenario == "give-up", "suggestions": []}
             if not reply["give_up"]:

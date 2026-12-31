@@ -422,3 +422,12 @@ def test_excerpt_protocol_records_prompt_and_serves_isolated_target_pages(mode):
             assert ids == expected.get(mode, ["tc-sample-renamed", "tc-last"])
             assert "tc-forged" not in ids
         assert control.state()["modelCalls"][0]["messages"][0]["content"] == prompt
+
+def test_the_cover_scenario_reads_one_book_and_keeps_what_the_model_was_sent():
+    with running_fixture() as base:
+        control = SearchReviewControl(base)
+        control.configure("cover-hobbit")
+        reply = call(base, "/v1/chat/completions", {"messages": [{"role": "user", "content": "picture"}]})[1]
+        reading = json.loads(reply["choices"][0]["message"]["content"])
+        assert reading == {"schema": "cover-identification/1", "legible": True, "title": "The Hobbit", "author": None}
+        assert control.state()["modelCalls"][0]["messages"][0]["content"] == "picture"

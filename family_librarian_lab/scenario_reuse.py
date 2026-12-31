@@ -49,7 +49,7 @@ FRESH_CASES = {
     "cwa-sftp-key": "CWA-S-01 CWA-S-02 CWA-S-03 CWA-S-04 CWA-S-05 CWA-S-06",
     "cwa-sftp-password": "CWA-S-02 CWA-S-03",
     "smtp": "SMTP-01 SMTP-02 SMTP-03 SMTP-04", "communications": "COMM-01 COMM-02 COMM-03 COMM-04",
-    "matrix": "MTX-01 MTX-02 MTX-03 MTX-04 MTX-05 MTX-06 MTX-07 MTX-08",
+    "matrix": "MTX-01 MTX-02 MTX-03 MTX-04 MTX-05 MTX-06 MTX-07 MTX-08 MTX-09",
     "gutenberg": "GUT-01 GUT-02 GUT-06 GUT-11 GUT-12 GUT-13",
     "external-provider": "EXTPROV-01 EXTPROV-02 EXTPROV-03 EXTPROV-04",
     "acquisition-questions": "Q-01 Q-02 Q-14 Q-03 Q-04 Q-05 Q-06 Q-07 Q-08 Q-09 Q-11 Q-12 Q-13",

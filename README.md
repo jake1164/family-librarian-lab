@@ -423,7 +423,8 @@ Matrix DM for one requester with both providers enabled), `MTX-05` (a capitalize
 account on the bot's server), `MTX-06` (a new member is offered setup, is shown the real server and bot, links
 using only that, and is then no longer asked) and `MTX-07` (an encrypted message before verification gets an
 explanation, and the plain-text code still works) and `MTX-08` (a sixth connection code within
-fifteen minutes is refused as a limit). See `tests/test_matrix.py`'s own
+fifteen minutes is refused as a limit) and `MTX-09` (a cover photo with a question is answered, and a request
+waits for the member's pick; needs a product build with photo questions). See `tests/test_matrix.py`'s own
 module docstring for the full detail. Not covered, same blocker as `cwa-local`'s own
 `KIN-01`/`KIN-02` gap (nothing in the app yet triggers a real Kindle send, so nothing produces
 a real `DeliveryAttempt` to hang a confirmation ask off of): `KindleDeliveryConfirmationRequested`

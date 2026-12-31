@@ -244,7 +244,7 @@ def test_all_registered_suites_have_audited_profiles_and_fixture_setup(monkeypat
         "cwa-local": {"cwa-local"}, "abs": {"abs"}, "abs-bundle": {"abs", "gutenberg"},
         "cwa-sftp-key": {"cwa-sftp-key"}, "cwa-sftp-password": {"cwa-sftp-password"},
         "smtp": {"smtp"}, "communications": {"smtp", "cwa-local"},
-        "matrix": {"matrix", "cwa-local", "smtp"}, "gutenberg": {"gutenberg", "cwa-local"},
+        "matrix": {"matrix", "cwa-local", "smtp", "search-review"}, "gutenberg": {"gutenberg", "cwa-local"},
         "external-provider": {"external-provider", "cwa-local"},
         "acquisition-questions": {"external-provider", "cwa-local", "abs"},
         "acquisition-questions-matrix": {"matrix", "cwa-local", "external-provider"},
